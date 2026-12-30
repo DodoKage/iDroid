@@ -90,33 +90,49 @@ static NSError *idroid_protocol_error(NSString *description) {
                             userInfo:@{NSLocalizedDescriptionKey: description}];
 }
 
-static SEL idroid_original_selector(SEL selector) {
-    static __thread char name[512];
-    const char *original_name = sel_getName(selector);
-    int result = snprintf(name, sizeof(name), "idroid_appleauth_original_%s", original_name);
-    if (result < 0 || (size_t)result >= sizeof(name)) return NULL;
-    return sel_registerName(name);
-}
+typedef struct idroid_installed_hook {
+    Class target_cls;
+    SEL selector;
+    IMP replacement;
+    IMP original;
+} idroid_installed_hook_t;
+
+static idroid_installed_hook_t g_installed_hooks[256];
+static std::atomic<size_t> g_installed_hook_count(0);
+
+static NSDictionary *idroid_AKBAAAttestationData_anisetteHeaders(id self, SEL selector);
+static void idroid_AKBAAAttestationData_updateFromAnisetteData(id self, SEL selector, id anisette);
 
 static BOOL idroid_add_swizzle(Class target, SEL selector, IMP replacement, BOOL class_method) {
     Class target_cls;
     Method method;
-    SEL alias;
     IMP original_imp;
     const char *types;
+    size_t count;
     if (target == Nil || selector == NULL || replacement == NULL) return NO;
     target_cls = class_method ? object_getClass((id)target) : target;
     if (target_cls == Nil) return NO;
+    count = g_installed_hook_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        if (g_installed_hooks[i].target_cls == target_cls &&
+            g_installed_hooks[i].selector == selector) {
+            return NO;
+        }
+    }
+    if (count >= sizeof(g_installed_hooks) / sizeof(g_installed_hooks[0])) return NO;
     method = class_getInstanceMethod(target_cls, selector);
     if (method == NULL) return NO;
-    alias = idroid_original_selector(selector);
-    if (alias == NULL) return NO;
     original_imp = method_getImplementation(method);
     if (original_imp == replacement) return NO;
     types = method_getTypeEncoding(method);
-    /* Store the original IMP under a per-selector alias on target_cls itself;
-     * class_addMethod fails cleanly if this class was already swizzled. */
-    if (!class_addMethod(target_cls, alias, original_imp, types)) return NO;
+    /* Publish the (target_cls, selector, replacement) -> original_imp entry
+     * before activating the replacement so concurrent callers and [super ...]
+     * dispatches always resolve the exact original IMP for their own hook. */
+    g_installed_hooks[count].target_cls = target_cls;
+    g_installed_hooks[count].selector = selector;
+    g_installed_hooks[count].replacement = replacement;
+    g_installed_hooks[count].original = original_imp;
+    g_installed_hook_count.store(count + 1, std::memory_order_release);
     /* Install replacement on target_cls without mutating an inherited method
      * on a superclass. */
     if (!class_addMethod(target_cls, selector, replacement, types)) {
@@ -125,26 +141,39 @@ static BOOL idroid_add_swizzle(Class target, SEL selector, IMP replacement, BOOL
     return YES;
 }
 
-static IMP idroid_original_imp(id self, SEL selector) {
-    SEL alias = idroid_original_selector(selector);
-    Class cls = object_getClass(self);
-    Method method = alias == NULL ? NULL : class_getInstanceMethod(cls, alias);
-    return method == NULL ? NULL : method_getImplementation(method);
+static IMP idroid_find_original_imp(Class start_cls, SEL selector, IMP replacement) {
+    size_t count;
+    if (start_cls == Nil || selector == NULL || replacement == NULL) return NULL;
+    count = g_installed_hook_count.load(std::memory_order_acquire);
+    for (Class cls = start_cls; cls != Nil; cls = class_getSuperclass(cls)) {
+        for (size_t i = 0; i < count; ++i) {
+            if (g_installed_hooks[i].target_cls == cls &&
+                g_installed_hooks[i].selector == selector &&
+                g_installed_hooks[i].replacement == replacement) {
+                return g_installed_hooks[i].original;
+            }
+        }
+    }
+    return NULL;
 }
 
-static IMP idroid_original_class_imp(Class cls, SEL selector) {
-    SEL alias = idroid_original_selector(selector);
-    Method method = alias == NULL ? NULL : class_getClassMethod(cls, alias);
-    return method == NULL ? NULL : method_getImplementation(method);
+static IMP idroid_original_imp_for(id self, SEL selector, IMP replacement) {
+    if (self == nil) return NULL;
+    return idroid_find_original_imp(object_getClass(self), selector, replacement);
 }
 
-static void idroid_call_original_void(id self, SEL selector) {
-    IMP imp = idroid_original_imp(self, selector);
+static IMP idroid_original_class_imp_for(Class cls, SEL selector, IMP replacement) {
+    if (cls == Nil) return NULL;
+    return idroid_find_original_imp(object_getClass((id)cls), selector, replacement);
+}
+
+static void idroid_call_original_void_for(id self, SEL selector, IMP replacement) {
+    IMP imp = idroid_original_imp_for(self, selector, replacement);
     if (imp != NULL) ((idroid_void_noarg_fn)imp)(self, selector);
 }
 
-static id idroid_call_original_id(id self, SEL selector) {
-    IMP imp = idroid_original_imp(self, selector);
+static id idroid_call_original_id_for(id self, SEL selector, IMP replacement) {
+    IMP imp = idroid_original_imp_for(self, selector, replacement);
     return imp == NULL ? nil : ((idroid_id_noarg_fn)imp)(self, selector);
 }
 
@@ -352,7 +381,7 @@ static NSDictionary *idroid_build_baa_anisette_headers(id self) {
     idroid_anisette_t values;
     BOOL have_values = idroid_get_anisette_values(&values, YES);
     SEL orig_sel = sel_registerName("anisetteHeaders");
-    IMP orig_imp = self == nil ? NULL : idroid_original_imp(self, orig_sel);
+    IMP orig_imp = self == nil ? NULL : idroid_original_imp_for(self, orig_sel, (IMP)idroid_AKBAAAttestationData_anisetteHeaders);
     if (orig_imp != NULL && t_in_baa_attestation == 0) {
         ++t_in_baa_attestation;
         id orig = ((id (*)(id, SEL))orig_imp)(self, orig_sel);
@@ -400,7 +429,7 @@ static id idroid_make_attestation_data(void) {
     }
     anisette = idroid_make_anisette_data(&values);
     update_selector = sel_registerName("updateFromAnisetteData:");
-    update_imp = idroid_original_imp(data, update_selector);
+    update_imp = idroid_original_imp_for(data, update_selector, (IMP)idroid_AKBAAAttestationData_updateFromAnisetteData);
     if (anisette != nil && update_imp != NULL && t_in_baa_attestation == 0) {
         ++t_in_baa_attestation;
         ((void (*)(id, SEL, id))update_imp)(data, update_selector, anisette);
@@ -474,7 +503,7 @@ static id idroid_AKDevice_uniqueDeviceIdentifier(id self, SEL selector) {
     if (idroid_get_anisette_values(&values, YES) && values.x_mme_device_id[0] != '\0') {
         return idroid_string_from_c(values.x_mme_device_id);
     }
-    return idroid_call_original_id(self, selector);
+    return idroid_call_original_id_for(self, selector, (IMP)idroid_AKDevice_uniqueDeviceIdentifier);
 }
 
 static id idroid_AKDevice_serialNumber(id self, SEL selector) {
@@ -482,7 +511,7 @@ static id idroid_AKDevice_serialNumber(id self, SEL selector) {
     if (idroid_get_anisette_values(&values, YES) && values.x_apple_i_srl_no[0] != '\0') {
         return idroid_string_from_c(values.x_apple_i_srl_no);
     }
-    return idroid_call_original_id(self, selector);
+    return idroid_call_original_id_for(self, selector, (IMP)idroid_AKDevice_serialNumber);
 }
 
 static id idroid_AKDevice_serverFriendlyDescription(id self, SEL selector) {
@@ -490,7 +519,7 @@ static id idroid_AKDevice_serverFriendlyDescription(id self, SEL selector) {
     if (idroid_get_anisette_values(&values, YES) && values.x_mme_client_info[0] != '\0') {
         return idroid_string_from_c(values.x_mme_client_info);
     }
-    return idroid_call_original_id(self, selector);
+    return idroid_call_original_id_for(self, selector, (IMP)idroid_AKDevice_serverFriendlyDescription);
 }
 
 static void idroid_AKStrongDeviceIdentitySigner_shouldExcludeBAA(id self, SEL selector,
@@ -523,7 +552,7 @@ static NSDictionary *idroid_AKBAAAttestationData_baaAttestationHeaders(id self, 
 
 static void idroid_AKBAAAttestationData_encodeWithCoder(id self, SEL selector, id coder) {
     typedef void (*fn)(id, SEL, id);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKBAAAttestationData_encodeWithCoder);
     if (imp != NULL && t_in_baa_attestation == 0) {
         ++t_in_baa_attestation;
         ((fn)imp)(self, selector, coder);
@@ -533,7 +562,7 @@ static void idroid_AKBAAAttestationData_encodeWithCoder(id self, SEL selector, i
 
 static void idroid_AKBAAAttestationData_updateFromAnisetteData(id self, SEL selector, id data) {
     typedef void (*fn)(id, SEL, id);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKBAAAttestationData_updateFromAnisetteData);
     if (imp != NULL && t_in_baa_attestation == 0) {
         ++t_in_baa_attestation;
         ((fn)imp)(self, selector, data);
@@ -865,7 +894,7 @@ static id idroid_align_header_dictionary(id url, id headers) {
 
 static id idroid_AKAppleIDSession_headersForRequest(id self, SEL selector, id request) {
     typedef id (*fn)(id, SEL, id);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKAppleIDSession_headersForRequest);
     id orig = imp == NULL ? nil : ((fn)imp)(self, selector, request);
     if (!idroid_is_apple_request_object(request)) return orig;
     NSURL *url = [request respondsToSelector:@selector(URL)] ? [request URL] : nil;
@@ -874,15 +903,21 @@ static id idroid_AKAppleIDSession_headersForRequest(id self, SEL selector, id re
 
 static id idroid_AKAppleIDSession_generateHeadersError(id self, SEL selector, id request, NSError **error) {
     typedef id (*fn)(id, SEL, id, NSError **);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKAppleIDSession_generateHeadersError);
     id orig = imp == NULL ? nil : ((fn)imp)(self, selector, request, error);
     if (!idroid_is_apple_request_object(request)) return orig;
     NSURL *url = [request respondsToSelector:@selector(URL)] ? [request URL] : nil;
     return idroid_align_header_dictionary(url, orig);
 }
 
+static id idroid_AIASRequest_urlRequest(id self, SEL selector) {
+    id result = idroid_call_original_id_for(self, selector, (IMP)idroid_AIASRequest_urlRequest);
+    idroid_align_headers_only(result);
+    return result;
+}
+
 static id idroid_AIASSession_request(id self, SEL selector) {
-    id result = idroid_call_original_id(self, selector);
+    id result = idroid_call_original_id_for(self, selector, (IMP)idroid_AIASSession_request);
     idroid_align_headers_only(result);
     return result;
 }
@@ -899,7 +934,7 @@ static NSDictionary *idroid_align_headers_unconditional(NSDictionary *headers) {
 static void idroid_AKAppleIDSession_headersForRequestCompletion(id self, SEL selector, id request,
                                                                 idroid_headers_completion_t completion) {
     typedef void (*fn)(id, SEL, id, idroid_headers_completion_t);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKAppleIDSession_headersForRequestCompletion);
     if (imp == NULL) {
         if (completion != nil) completion(nil, idroid_protocol_error(@"Session unavailable"));
         return;
@@ -917,7 +952,7 @@ static void idroid_AKAppleIDSession_headersForRequestCompletion(id self, SEL sel
 static void idroid_AKAppleIDSession_headersCompletion(id self, SEL selector,
                                                       idroid_headers_completion_t completion) {
     typedef void (*fn)(id, SEL, idroid_headers_completion_t);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKAppleIDSession_headersCompletion);
     if (imp == NULL) {
         if (completion != nil) completion(nil, idroid_protocol_error(@"Session unavailable"));
         return;
@@ -932,7 +967,7 @@ static void idroid_AKAppleIDSession_headersCompletion(id self, SEL selector,
 static void idroid_AKAppleIDSession_generateForTaskCompletion(id self, SEL selector, id task,
                                                               idroid_headers_completion_t completion) {
     typedef void (*fn)(id, SEL, id, idroid_headers_completion_t);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKAppleIDSession_generateForTaskCompletion);
     if (imp == NULL) {
         if (completion != nil) completion(nil, idroid_protocol_error(@"Session unavailable"));
         return;
@@ -952,7 +987,7 @@ static void idroid_AKAppleIDSession_generateForTaskCompletion(id self, SEL selec
 
 static void idroid_AKResourceLoadDelegate_signRequest(id self, SEL selector, id request) {
     typedef void (*fn)(id, SEL, id);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKResourceLoadDelegate_signRequest);
     if (imp != NULL) ((fn)imp)(self, selector, request);
     idroid_align_headers_only(request);
 }
@@ -962,7 +997,7 @@ static id idroid_AIASSession_requestWithURL(id self, SEL selector, id url, id da
                                             id companion_client_info, id team_id,
                                             id client_id, id additional_headers) {
     typedef id (*fn)(id, SEL, id, id, id, id, id, id, id, id);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AIASSession_requestWithURL);
     id effective_headers = idroid_align_header_dictionary(url, additional_headers);
     id effective_client_info = client_info;
     idroid_anisette_t values;
@@ -1014,7 +1049,7 @@ static void idroid_AAURLSessionContext_headers(id self, SEL selector, NSData *da
 
 static id idroid_AKAbsintheSigner_signatureForURLRequest(id self, SEL selector, NSURLRequest *request) {
     typedef NSString *(*fn)(id, SEL, NSURLRequest *);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKAbsintheSigner_signatureForURLRequest);
     if (!idroid_is_apple_request(request)) {
         return imp == NULL ? nil : ((fn)imp)(self, selector, request);
     }
@@ -1025,7 +1060,7 @@ static void idroid_AKAbsintheSigner_signatureForURLRequestCompletion(id self, SE
                                                                       NSURLRequest *request,
                                                                       idroid_ak_signature_completion_t completion) {
     typedef void (*fn)(id, SEL, NSURLRequest *, idroid_ak_signature_completion_t);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKAbsintheSigner_signatureForURLRequestCompletion);
     if (!idroid_is_apple_request(request)) {
         if (imp != NULL) ((fn)imp)(self, selector, request, completion);
         else if (completion != nil) completion(nil, nil);
@@ -1049,7 +1084,7 @@ static NSDictionary *idroid_AADeviceProvisioningSession_info(id self, SEL select
             @"otp_data": idroid_string_from_c(values.x_apple_i_md)
         };
     }
-    return idroid_call_original_id(self, selector);
+    return idroid_call_original_id_for(self, selector, (IMP)idroid_AADeviceProvisioningSession_info);
 }
 
 static id idroid_align_aa_token_exchange_request(id req_obj) {
@@ -1088,7 +1123,7 @@ static id idroid_align_aa_token_exchange_request(id req_obj) {
 }
 
 static id idroid_AARequest_urlRequest(id self, SEL selector) {
-    id req_obj = idroid_call_original_id(self, selector);
+    id req_obj = idroid_call_original_id_for(self, selector, (IMP)idroid_AARequest_urlRequest);
     if (req_obj == nil || ![req_obj isKindOfClass:[NSURLRequest class]]) return req_obj;
     NSURL *url = [(NSURLRequest *)req_obj URL];
     if (!idroid_url_is_icloud_host(url)) return req_obj;
@@ -1101,8 +1136,13 @@ static id idroid_AARequest_urlRequest(id self, SEL selector) {
     return req_obj;
 }
 
-static id idroid_AALoginRequest_urlRequest(id self, SEL selector) {
-    id req_obj = idroid_call_original_id(self, selector);
+static id idroid_AALoginDelegatesRequest_urlRequest(id self, SEL selector) {
+    id req_obj = idroid_call_original_id_for(self, selector, (IMP)idroid_AALoginDelegatesRequest_urlRequest);
+    return idroid_align_aa_token_exchange_request(req_obj);
+}
+
+static id idroid_AALoginAccountRequest_urlRequest(id self, SEL selector) {
+    id req_obj = idroid_call_original_id_for(self, selector, (IMP)idroid_AALoginAccountRequest_urlRequest);
     return idroid_align_aa_token_exchange_request(req_obj);
 }
 
@@ -1110,7 +1150,7 @@ static void idroid_AAURLSessionContext_appleIDHeaders(id self, SEL selector, id 
                                                        id task, id response,
                                                        void (^completion)(BOOL, NSDictionary *)) {
     typedef void (*fn)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *));
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AAURLSessionContext_appleIDHeaders);
     if (imp == NULL) {
         if (completion != nil) completion(NO, nil);
         return;
@@ -1177,7 +1217,7 @@ typedef id (*idroid_aa_resp_init_fn)(__attribute__((ns_consumed)) id, SEL, id, i
 __attribute__((ns_returns_retained))
 static id idroid_AAResponse_initMedia(__attribute__((ns_consumed)) id self, SEL selector,
                                       id http_response, id data, id media_type) {
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AAResponse_initMedia);
     if (imp == NULL) return nil;
     data = idroid_patch_prefpane_delegates_dsid(http_response, data);
     return ((idroid_aa_resp_init_fn)imp)(self, selector, http_response, data, media_type);
@@ -1186,7 +1226,7 @@ static id idroid_AAResponse_initMedia(__attribute__((ns_consumed)) id self, SEL 
 static void idroid_AKResourceLoadDelegate_signRequestCompletion(id self, SEL selector, id request,
                                                                  void (^completion)(BOOL, NSError *)) {
     typedef void (*fn)(id, SEL, id, void (^)(BOOL, NSError *));
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKResourceLoadDelegate_signRequestCompletion);
     if (imp == NULL) {
         idroid_align_headers_only(request);
         if (completion != nil) completion(YES, nil);
@@ -1202,7 +1242,7 @@ static void idroid_AKResourceLoadDelegate_signRequestCompletion(id self, SEL sel
 static void idroid_RUIHTTPRequest_loadRequest(id self, SEL selector, id request) {
     typedef void (*fn)(id, SEL, id);
     idroid_align_headers_only(request);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_RUIHTTPRequest_loadRequest);
     if (imp != NULL) ((fn)imp)(self, selector, request);
 }
 
@@ -1210,7 +1250,7 @@ static id idroid_AKPushHelper_publicAPSToken(id self, SEL selector) {
     Class cls = object_getClass(self);
     Ivar conn_ivar = cls != Nil ? class_getInstanceVariable(cls, "_apsConnection") : NULL;
     if (conn_ivar != NULL && ivar_getOffset(conn_ivar) > 0 && object_getIvar(self, conn_ivar) != nil) {
-        return idroid_call_original_id(self, selector);
+        return idroid_call_original_id_for(self, selector, (IMP)idroid_AKPushHelper_publicAPSToken);
     }
     return nil;
 }
@@ -1221,7 +1261,7 @@ static BOOL idroid_AKPushHelper_shouldProcessPush(id self, SEL selector, id mess
         NSUInteger cmd = ((NSUInteger (*)(id, SEL))objc_msgSend)(message, sel_registerName("command"));
         if (cmd == 100) return NO;
     }
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_AKPushHelper_shouldProcessPush);
     return imp == NULL ? NO : ((fn)imp)(self, selector, message, account);
 }
 
@@ -1279,7 +1319,7 @@ static void idroid_ACDKeychain_add(Class self, SEL selector, NSString *service,
                                    NSString *username, NSString *access_group, NSData *password,
                                    NSDictionary *options, NSError **error) {
     typedef void (*fn)(Class, SEL, NSString *, NSString *, NSString *, NSData *, NSDictionary *, NSError **);
-    IMP imp = idroid_original_class_imp(self, selector);
+    IMP imp = idroid_original_class_imp_for(self, selector, (IMP)idroid_ACDKeychain_add);
     if (imp != NULL) ((fn)imp)(self, selector, service, username, access_group, password,
                                idroid_remap_dictionary(options), error);
 }
@@ -1288,7 +1328,7 @@ static void idroid_ACDKeychain_update(Class self, SEL selector, NSString *servic
                                       NSString *username, NSString *access_group,
                                       NSDictionary *values, NSDictionary *options, NSError **error) {
     typedef void (*fn)(Class, SEL, NSString *, NSString *, NSString *, NSDictionary *, NSDictionary *, NSError **);
-    IMP imp = idroid_original_class_imp(self, selector);
+    IMP imp = idroid_original_class_imp_for(self, selector, (IMP)idroid_ACDKeychain_update);
     if (imp != NULL) ((fn)imp)(self, selector, service, username, access_group,
                                idroid_remap_dictionary(values), idroid_remap_dictionary(options), error);
 }
@@ -1298,7 +1338,7 @@ static BOOL idroid_ACDKeychainManager_add(Class self, SEL selector, id item, NSS
                                           NSString *accessibility, BOOL syncable, BOOL requires_touch,
                                           NSError **error) {
     typedef BOOL (*fn)(Class, SEL, id, NSString *, NSString *, NSString *, NSString *, BOOL, BOOL, NSError **);
-    IMP imp = idroid_original_class_imp(self, selector);
+    IMP imp = idroid_original_class_imp_for(self, selector, (IMP)idroid_ACDKeychainManager_add);
     (void)requires_touch;
     return imp == NULL ? NO : ((fn)imp)(self, selector, item, service, username, access_group,
                                          idroid_remap_accessibility(accessibility),
@@ -1310,7 +1350,7 @@ static BOOL idroid_ACDKeychainManager_set(Class self, SEL selector, id item, NSS
                                           NSString *accessibility, BOOL syncable, BOOL requires_touch,
                                           NSDictionary *options, NSError **error) {
     typedef BOOL (*fn)(Class, SEL, id, NSString *, NSString *, NSString *, NSString *, BOOL, BOOL, NSDictionary *, NSError **);
-    IMP imp = idroid_original_class_imp(self, selector);
+    IMP imp = idroid_original_class_imp_for(self, selector, (IMP)idroid_ACDKeychainManager_set);
     (void)requires_touch;
     return imp == NULL ? NO : ((fn)imp)(self, selector, item, service, username, access_group,
                                          idroid_remap_accessibility(accessibility),
@@ -1333,7 +1373,7 @@ static BOOL idroid_account_is_apple_account(id account) {
 static BOOL idroid_ACDAccountNotifier_canRemove(id self, SEL selector, id account,
                                                  id store, NSError **error) {
     typedef BOOL (*fn)(id, SEL, id, id, NSError **);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_ACDAccountNotifier_canRemove);
     if (idroid_account_is_apple_account(account)) {
         if (error != NULL) *error = nil;
         return YES;
@@ -1379,7 +1419,7 @@ static BOOL idroid_renewal_is_forced(NSDictionary *options) {
 static void idroid_ACDAccountStore_renew(id self, SEL selector, id account, NSDictionary *options,
                                           idroid_renewal_completion_t completion) {
     typedef void (*fn)(id, SEL, id, NSDictionary *, idroid_renewal_completion_t);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_ACDAccountStore_renew);
     if (!idroid_renewal_is_forced(options)) {
         if (imp != NULL) ((fn)imp)(self, selector, account, options, completion);
         else if (completion != nil) completion(nil, idroid_protocol_error(@"Account renewal unavailable"));
@@ -1397,7 +1437,7 @@ static void idroid_ACDAccountStore_renew(id self, SEL selector, id account, NSDi
 }
 
 static double idroid_IDSSignInController_signInTimeout(id self, SEL selector) {
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_IDSSignInController_signInTimeout);
     double original = imp == NULL ? 5.0 : ((idroid_double_noarg_fn)imp)(self, selector);
     return original <= 0.0 ? 5.0 : std::min(original, 5.0);
 }
@@ -1407,7 +1447,7 @@ static void idroid_IDSSignInController_signInProvided(id self, SEL selector, id 
                                                        BOOL wait_registered,
                                                        idroid_object_completion_t completion) {
     typedef void (*fn)(id, SEL, id, id, unsigned long long, BOOL, idroid_object_completion_t);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_IDSSignInController_signInProvided);
     if (imp != NULL) ((fn)imp)(self, selector, username, credential, service, NO, completion);
     else if (completion != nil) completion(nil, idroid_protocol_error(@"Sign-in unavailable"));
     (void)wait_registered;
@@ -1417,7 +1457,7 @@ static void idroid_IDSSignInController_signInService(id self, SEL selector, id u
                                                       unsigned long long service, BOOL wait_registered,
                                                       idroid_object_completion_t completion) {
     typedef void (*fn)(id, SEL, id, unsigned long long, BOOL, idroid_object_completion_t);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_IDSSignInController_signInService);
     if (imp != NULL) ((fn)imp)(self, selector, username, service, NO, completion);
     else if (completion != nil) completion(nil, idroid_protocol_error(@"Sign-in unavailable"));
     (void)wait_registered;
@@ -1454,13 +1494,13 @@ static NSDictionary *idroid_AAUISignOutController_dataclassOptions(id self, SEL 
 }
 
 static void idroid_NSMutableURLRequest_addHeaders(id self, SEL selector) {
-    idroid_call_original_void(self, selector);
+    idroid_call_original_void_for(self, selector, (IMP)idroid_NSMutableURLRequest_addHeaders);
     idroid_align_headers_only(self);
 }
 
 static BOOL idroid_NSBundle_load(id self, SEL selector) {
     typedef BOOL (*fn)(id, SEL);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_NSBundle_load);
     BOOL result = imp == NULL ? NO : ((fn)imp)(self, selector);
     idroid_install_all_hooks();
     return result;
@@ -1468,7 +1508,7 @@ static BOOL idroid_NSBundle_load(id self, SEL selector) {
 
 static BOOL idroid_NSBundle_loadAndReturnError(id self, SEL selector, NSError **error) {
     typedef BOOL (*fn)(id, SEL, NSError **);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_NSBundle_loadAndReturnError);
     BOOL result = imp == NULL ? NO : ((fn)imp)(self, selector, error);
     idroid_install_all_hooks();
     return result;
@@ -1476,7 +1516,7 @@ static BOOL idroid_NSBundle_loadAndReturnError(id self, SEL selector, NSError **
 
 static Class idroid_NSBundle_principalClass(id self, SEL selector) {
     typedef Class (*fn)(id, SEL);
-    IMP imp = idroid_original_imp(self, selector);
+    IMP imp = idroid_original_imp_for(self, selector, (IMP)idroid_NSBundle_principalClass);
     Class result = imp == NULL ? Nil : ((fn)imp)(self, selector);
     idroid_install_all_hooks();
     return result;
@@ -1561,8 +1601,8 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AKAbsintheSigner", "signatureForURLRequest:completionHandler:", (IMP)idroid_AKAbsintheSigner_signatureForURLRequestCompletion, NO},
     {"AADeviceProvisioningSession", "deviceProvisioningInfo", (IMP)idroid_AADeviceProvisioningSession_info, NO},
     {"AARequest", "urlRequest", (IMP)idroid_AARequest_urlRequest, NO},
-    {"AALoginDelegatesRequest", "urlRequest", (IMP)idroid_AALoginRequest_urlRequest, NO},
-    {"AALoginAccountRequest", "urlRequest", (IMP)idroid_AALoginRequest_urlRequest, NO},
+    {"AALoginDelegatesRequest", "urlRequest", (IMP)idroid_AALoginDelegatesRequest_urlRequest, NO},
+    {"AALoginAccountRequest", "urlRequest", (IMP)idroid_AALoginAccountRequest_urlRequest, NO},
     {"AAURLSessionContext", "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)idroid_AAURLSessionContext_appleIDHeaders, NO},
     {"AAResponse", "initWithHTTPResponse:data:mediaType:", (IMP)idroid_AAResponse_initMedia, NO},
     {"AKAppleIDPushHelperService", "_publicAPSToken", (IMP)idroid_AKPushHelper_publicAPSToken, NO},
@@ -1622,7 +1662,7 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AKAppleIDServerResourceLoadDelegate", "signRequest:withCompletionHandler:", (IMP)idroid_AKResourceLoadDelegate_signRequestCompletion, NO},
     {"RUIHTTPRequest", "loadRequest:", (IMP)idroid_RUIHTTPRequest_loadRequest, NO},
     {"RUIHTTPRequest", "_loadRequestMain:", (IMP)idroid_RUIHTTPRequest_loadRequest, NO},
-    {"AIASRequest", "URLRequest", (IMP)idroid_AIASSession_request, NO},
+    {"AIASRequest", "URLRequest", (IMP)idroid_AIASRequest_urlRequest, NO},
     {"AIASSession", "URLRequest", (IMP)idroid_AIASSession_request, NO},
     {"AIASSession", "request", (IMP)idroid_AIASSession_request, NO},
     {"AIASSession", "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
