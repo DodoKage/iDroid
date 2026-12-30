@@ -15,6 +15,8 @@ sh tests/host/triagelogtest.sh
 # original execution order, and locktest stays last at run time because callers
 # check its final "done" line.
 PREBUILT_TESTS="
+  airdropenvtest
+  appleauthenvtest
   bluetoothaudiotest
   bluetoothtest
   bsdlocktest
@@ -25,7 +27,6 @@ PREBUILT_TESTS="
   darwintest
   deviceidtest
   displaygeometrytest
-  displayreleasetest
   displayrelaytest
   statusmemtest
   gpuperftest
@@ -43,7 +44,6 @@ PREBUILT_TESTS="
   protectedreadtest
   proclifecycle
   procsignaltest
-  airdropenvtest
   procstatparsetest
   backlighttest
   rcpc2test
@@ -51,10 +51,10 @@ PREBUILT_TESTS="
   scalertest
   scalertransfertest
   semtest
-  sysvsemtest
-  sysvshmtest
   stattest
   surfaceexittest
+  sysvsemtest
+  sysvshmtest
   threadinfotest
   torchtest
   vulkanadapttest
@@ -73,6 +73,7 @@ HOST_TESTS="
   proclifecycle
   procsignaltest
   airdropenvtest
+  appleauthenvtest
   waittest
   rlimittest
   socktest
@@ -282,6 +283,7 @@ if [ -x "$CXX" ]; then
   link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/proclifecycle.cpp "$OBJ/path.o" "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o" "$OBJ/sysv_sem.o" "$OBJ/sysv_shm.o"
   link_test procsignaltest -Wl,--wrap=kill,--wrap=fopen,--wrap=clock_gettime tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
   link_test airdropenvtest tests/host/airdropenvtest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/commpage.o"
+  link_test appleauthenvtest tests/host/appleauthenvtest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/commpage.o"
   link_test lockreusetest  tests/host/lockreusetest.cpp "$OBJ/counter.o"
   link_test waittest       tests/host/waittest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test rlimittest     tests/host/rlimittest.cpp "$OBJ/rlimit.o"

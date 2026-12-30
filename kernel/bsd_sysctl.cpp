@@ -310,6 +310,9 @@ const Entry kEntries[] = {
     // The package tree survives turning the package manager off. Only the boot option authorizes its service.
     {"kern.idroid.packages", {0}, [] { return i32(proc::g_packages_enabled); }},
     {"kern.idroid.tweaks", {0}, [] { return i32(proc::g_tweaks_enabled && !proc::safe_mode_active()); }},
+    {"kern.idroid.apple_auth", {0}, [] { return i32(proc::g_apple_auth_enabled); }},
+    {"kern.idroid.apple_auth_port", {0}, [] { return i32(proc::g_apple_auth_port); }},
+    {"kern.idroid.apple_auth_nac_port", {0}, [] { return i32(proc::g_apple_auth_nac_port); }},
     {"kern.idroid.bluetooth", {0}, [] { return i32(bluetooth::socket_path != nullptr); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
 };

@@ -16,6 +16,7 @@
 #include <string>
 
 #include "aks.h"
+#include "apple_auth.h"
 #include "amfi.h"
 #include "avc.h"
 #include "battery.h"
@@ -70,8 +71,8 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--direct-lookup] [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--device-model MODEL] [--phone-display WxH@SCALE] [--dynamic-island activities|always] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--home-cores] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--packages] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--bluetooth-socket PATH] [--carplay-bluetooth] [--carplay] [--casefold-volume PATH] "
+          "[--apple-auth] [--apple-auth-port N] [--apple-auth-nac-port N] "
           "[--scratch DIR] [--pacga-trap] [--rcv-spin US] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--p-cores PROGRAMS] [--e-cores PROGRAMS] "
@@ -248,6 +249,17 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--casefold-volume") && !fold_volume && i + 1 < argc) fold_volume = argv[++i];
     else if (!strcmp(argv[i], "--packages")) packages_enabled = true;
     else if (!strcmp(argv[i], "--tweaks")) proc::g_tweaks_enabled = true;
+    else if (!strcmp(argv[i], "--apple-auth")) proc::g_apple_auth_enabled = true;
+    else if (!strcmp(argv[i], "--apple-auth-port") && i + 1 < argc) {
+      uint16_t port = 0;
+      if (!apple_auth::parse_port(argv[++i], &port)) usage();
+      proc::g_apple_auth_port = port;
+    }
+    else if (!strcmp(argv[i], "--apple-auth-nac-port") && i + 1 < argc) {
+      uint16_t port = 0;
+      if (!apple_auth::parse_port(argv[++i], &port)) usage();
+      proc::g_apple_auth_nac_port = port;
+    }
     else if (!strcmp(argv[i], "--p-cores") && i + 1 < argc) proc::g_p_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--e-cores") && i + 1 < argc) proc::g_e_core_programs = argv[++i];
     else if (!strcmp(argv[i], "--no-qos-nice")) threads::g_qos_nice = false;

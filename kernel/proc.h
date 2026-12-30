@@ -658,6 +658,9 @@ extern const char* g_p_core_programs;
 extern const char* g_e_core_programs;
 extern bool g_packages_enabled;  // read-only boot decision for the installer
 extern bool g_tweaks_enabled;
+extern bool g_apple_auth_enabled;
+extern uint16_t g_apple_auth_port;
+extern uint16_t g_apple_auth_nac_port;
 bool safe_mode_active();         // true after SpringBoard crashes twice with tweaks
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.

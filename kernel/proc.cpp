@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "commpage.h"
+#include "apple_auth.h"
 #include "diskimage.h"
 #include "cred.h"
 #include "cpu_topo.h"
@@ -70,6 +71,13 @@ namespace idroid {
 extern char g_exe_path[1024];
 }
 
+// Standalone host tests include proc.cpp without linking identity.cpp. Keep these optional
+// references weak so those tests can still exercise unrelated environment adapters.
+namespace idroid::identity {
+bool ios() __attribute__((weak));
+bool mac() __attribute__((weak));
+}
+
 namespace idroid::proc {
 // A knote lives in its owner's private address space. Keep its last status
 // in shared memory so collection in another process can precede delivery.
@@ -84,6 +92,9 @@ const char* g_p_core_programs = nullptr;
 const char* g_e_core_programs = nullptr;
 bool g_packages_enabled = false;
 bool g_tweaks_enabled = false;
+bool g_apple_auth_enabled = false;
+uint16_t g_apple_auth_port = apple_auth::kDefaultPort;
+uint16_t g_apple_auth_nac_port = apple_auth::kDefaultNacPort;
 const char* g_panel_env = nullptr;
 namespace {
 
@@ -607,6 +618,8 @@ bool only_matches(const char* gpath) {
   return !g_log_only[0] || program_matches(gpath, g_log_only);
 }
 
+constexpr int kGuestEnvCapacity = 32;
+
 // Set the exec thread's affinity before any guest threads are created. An
 // in-process exec and a fork inherit it, so put the original mask back when
 // an unlisted helper (or a command started from Terminal) replaces the image.
@@ -635,7 +648,7 @@ void exec_affinity(const char* path) {
   if (active && !sched_setaffinity(0, sizeof original, &original)) active = nullptr;
 }
 
-// The strings added to a program's environment, into `out` (room for 20): the --system-env
+// The strings added to a program's environment, into `out` (room for kGuestEnvCapacity): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
@@ -653,6 +666,39 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
+
+  // Apple Account compatibility is deliberately opt-in. A developer-provided insertion list
+  // remains authoritative, while the port variables are still available to a compatible
+  // process when the helper is installed.
+  const bool apple_ios = identity::ios && identity::ios();
+  const bool apple_mac = identity::mac && identity::mac();
+  if (g_apple_auth_enabled && (apple_ios || apple_mac) &&
+      apple_auth::should_inject(gpath)) {
+    char host[path::kMax];
+    if (path::resolve(apple_auth::kGuestDylibPath, true, host) == 0 && access(host, R_OK) == 0) {
+      bool has_insert = false;
+      bool has_port = false;
+      bool has_nac_port = false;
+      for (int i = 0; i < n; ++i) {
+        const std::string_view value(out[i]);
+        has_insert |= value.starts_with("DYLD_INSERT_LIBRARIES=");
+        has_port |= value.starts_with("IDROID_APPLE_AUTH_PORT=");
+        has_nac_port |= value.starts_with("IDROID_APPLE_NAC_PORT=");
+      }
+      if (!has_insert) out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-apple-auth.dylib";
+      static thread_local char port[32];
+      static thread_local char nac_port[32];
+      if (!has_port) {
+        snprintf(port, sizeof port, "IDROID_APPLE_AUTH_PORT=%u", static_cast<unsigned>(g_apple_auth_port));
+        out[n++] = port;
+      }
+      if (!has_nac_port) {
+        snprintf(nac_port, sizeof nac_port, "IDROID_APPLE_NAC_PORT=%u", static_cast<unsigned>(g_apple_auth_nac_port));
+        out[n++] = nac_port;
+      }
+    }
+  }
+
   if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
     out[n++] = bluetooth::kTransport;
     return n;
@@ -804,6 +850,17 @@ int copy_in_strings(uint64_t arr, char*** out, const char* const* extra = nullpt
   }
   for (size_t i = 0; i < n; ++i) r[i] = items[i];
   size_t out_n = n;
+  auto has_library = [](const char* list, const char* library, size_t library_len = static_cast<size_t>(-1)) {
+    const size_t want = library_len == static_cast<size_t>(-1) ? strlen(library) : library_len;
+    for (const char* p = list; *p;) {
+      const char* end = strchr(p, ':');
+      const size_t len = end ? static_cast<size_t>(end - p) : strlen(p);
+      if (len == want && strncmp(p, library, len) == 0) return true;
+      if (!end) break;
+      p = end + 1;
+    }
+    return false;
+  };
   for (int i = 0; i < nextra; ++i) {
     if (strncmp(extra[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
       size_t existing = out_n;
@@ -814,17 +871,39 @@ int copy_in_strings(uint64_t arr, char*** out, const char* const* extra = nullpt
         }
       }
       if (existing < out_n) {
-        // Merge iDroid helper dylibs onto SystemHook-idroid.dylib; leave explicit overrides alone.
-        if (strcmp(r[existing], "DYLD_INSERT_LIBRARIES=/usr/lib/SystemHook-idroid.dylib") == 0) {
-          const char* add = extra[i] + 22;
-          if (!strstr(r[existing] + 22, add)) {
-            size_t need = strlen(r[existing]) + 1 + strlen(add) + 1;
-            char* merged = static_cast<char*>(malloc(need));
+        // Merge iDroid helper dylibs onto a SystemHook list, including lists that already
+        // contain other helpers. Leave unrelated explicit insertion lists untouched.
+        const char* add = extra[i] + 22;
+        if (has_library(r[existing] + 22, "/usr/lib/SystemHook-idroid.dylib")) {
+          size_t missing = 0;
+          for (const char* p = add; *p;) {
+            const char* end = strchr(p, ':');
+            const size_t len = end ? static_cast<size_t>(end - p) : strlen(p);
+            if (len && !has_library(r[existing] + 22, p, len)) missing += len + 1;
+            if (!end) break;
+            p = end + 1;
+          }
+          if (missing) {
+            const size_t old_len = strlen(r[existing]);
+            char* merged = static_cast<char*>(malloc(old_len + missing + 1));
             if (!merged) {
               free_strings(r);
               return d::ENOMEM_;
             }
-            snprintf(merged, need, "%s:%s", r[existing], add);
+            memcpy(merged, r[existing], old_len + 1);
+            char* dst = merged + old_len;
+            for (const char* p = add; *p;) {
+              const char* end = strchr(p, ':');
+              const size_t len = end ? static_cast<size_t>(end - p) : strlen(p);
+              if (len && !has_library(merged + 22, p, len)) {
+                *dst++ = ':';
+                memcpy(dst, p, len);
+                dst += len;
+                *dst = 0;
+              }
+              if (!end) break;
+              p = end + 1;
+            }
             free(r[existing]);
             r[existing] = merged;
           }
@@ -3764,7 +3843,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   StringList argv;
   if (int e = copy_in_strings(a[3], &argv.data)) return trap::Sys::fail(e);
   const char* spawn_path = canonical;
-  const char* added[20];
+  const char* added[kGuestEnvCapacity];
   const int nadded = guest_env(spawn_path, added);
   StringList envp;
   if (int e = copy_in_strings(a[4], &envp.data, added, nadded)) return trap::Sys::fail(e);
@@ -4340,7 +4419,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   StringList argv;
   if (int e = copy_in_strings(a[1], &argv.data)) return trap::Sys::fail(e);
-  const char* added[20];
+  const char* added[kGuestEnvCapacity];
   const int nadded = guest_env(canonical, added);
   StringList envp;
   if (int e = copy_in_strings(a[2], &envp.data, added, nadded)) return trap::Sys::fail(e);
@@ -4352,7 +4431,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
 void exec_replace(const char* gpath_in, const char* const* argv) {
   char hpath[path::kMax], canonical[path::kMax];
   if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
-  const char* env[22];
+  const char* env[kGuestEnvCapacity + 1];
   int n = 0;
   env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   n += guest_env(canonical, env + n);
