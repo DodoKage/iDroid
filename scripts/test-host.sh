@@ -15,8 +15,6 @@ sh tests/host/triagelogtest.sh
 # original execution order, and locktest stays last at run time because callers
 # check its final "done" line.
 PREBUILT_TESTS="
-  airdropenvtest
-  appleauthenvtest
   bluetoothaudiotest
   bluetoothtest
   bsdlocktest
@@ -44,6 +42,8 @@ PREBUILT_TESTS="
   protectedreadtest
   proclifecycle
   procsignaltest
+  airdropenvtest
+  appleauthenvtest
   procstatparsetest
   backlighttest
   rcpc2test
@@ -51,10 +51,10 @@ PREBUILT_TESTS="
   scalertest
   scalertransfertest
   semtest
-  stattest
-  surfaceexittest
   sysvsemtest
   sysvshmtest
+  stattest
+  surfaceexittest
   threadinfotest
   torchtest
   vulkanadapttest
