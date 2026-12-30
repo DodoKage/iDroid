@@ -658,6 +658,16 @@ static NSDictionary* hook_baa_all_headers(id self, SEL _cmd) {
   bool hasMdm = origIsDict && [origDict[@"X-Apple-I-MD-M"] isKindOfClass:[NSString class]] &&
                 [(NSString*)origDict[@"X-Apple-I-MD-M"] length] > 0;
   bool hasRinfo = origIsDict && origDict[@"X-Apple-I-MD-RINFO"] != nil;
+  NSString* expectedLu = nil;
+  if (hdrs && [hdrs[@"X-Apple-I-MD-LU"] isKindOfClass:[NSString class]] &&
+      [(NSString*)hdrs[@"X-Apple-I-MD-LU"] length] > 0) {
+    expectedLu = hdrs[@"X-Apple-I-MD-LU"];
+  } else {
+    (void)get_cached_gsa_identity(nullptr, nullptr, &expectedLu, nullptr);
+  }
+  id origLu = origIsDict ? dict_get_ci(origDict, @"X-Apple-I-MD-LU") : nil;
+  bool luMatches = expectedLu.length == 0 ||
+                   ([origLu isKindOfClass:[NSString class]] && [(NSString*)origLu isEqualToString:expectedLu]);
 
   NSDictionary* res = origDict;
   if (!origIsDict || !hasMd || !hasMdm || !hasRinfo) {
@@ -669,10 +679,14 @@ static NSDictionary* hook_baa_all_headers(id self, SEL _cmd) {
       for (NSString* k in hdrs) {
         if (is_internal_key(k)) continue;
         id v = hdrs[k];
-        if ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0) merged[k] = v;
+        if ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0) dict_set_ci(merged, k, v);
       }
       res = [merged copy];
     }
+  } else if (!luMatches && expectedLu.length > 0) {
+    NSMutableDictionary* merged = [NSMutableDictionary dictionaryWithDictionary:origDict];
+    dict_set_ci(merged, @"X-Apple-I-MD-LU", expectedLu);
+    res = [merged copy];
   }
   t_in_baa_hook--;
   return res;
@@ -1416,6 +1430,7 @@ static void hook_ids_signin_user(id self, SEL _cmd, id user, unsigned long long 
 static void (*orig_aida_signin_svc)(id, SEL, id, id, id) = nullptr;
 static void hook_aida_signin_svc(id self, SEL _cmd, id service, id ctx, id comp) {
   NSString* svcName = [service isKindOfClass:[NSString class]] ? [(NSString*)service copy] : @"?";
+  logf("AIDASignIn svc=%s start", svcName.UTF8String ?: "?");
   struct timespec ts0{};
   clock_gettime(CLOCK_MONOTONIC, &ts0);
   void (^origCb)(BOOL, NSError*) = comp;
@@ -1597,20 +1612,223 @@ static void hook_aa_add_devid_hdr(id self, SEL _cmd) {
   }
 }
 
-// WebView / ResourceLoadDelegate / RUIHTTPRequest header alignment
+static NSString* join_key_names(NSDictionary* d);
+
+// WebView / ResourceLoadDelegate / RUIHTTPRequest / AKAppleIDSession header alignment
 static void align_webview_request(NSMutableURLRequest* req) {
   if (![req isKindOfClass:[NSMutableURLRequest class]] || !req.URL) return;
   NSString* us = req.URL.absoluteString;
   if (!url_is_icloud_host(us) && !url_is_gsa_host(us)) return;
   NSDictionary* hdrs = fetch_anisette_json(false);
   if (!hdrs) return;
-  for (NSString* k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU"]) {
+  for (NSString* k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+                        @"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone", @"X-Apple-I-Locale"]) {
     id v = hdrs[k];
     if ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0) {
       [req setValue:(NSString*)v forHTTPHeaderField:k];
     }
   }
+  if (url_is_icloud_host(us)) {
+    id md = hdrs[@"X-Apple-I-MD"];
+    id mdm = hdrs[@"X-Apple-I-MD-M"];
+    if ([md isKindOfClass:[NSString class]] && [(NSString*)md length] > 0 &&
+        [mdm isKindOfClass:[NSString class]] && [(NSString*)mdm length] > 0) {
+      [req setValue:(NSString*)md forHTTPHeaderField:@"X-Apple-MD"];
+      [req setValue:(NSString*)mdm forHTTPHeaderField:@"X-Apple-MD-M"];
+    }
+  }
   apply_gsa_identity_to_mreq(req, hdrs, "webview");
+}
+
+static NSDictionary* align_appleid_header_dict(NSDictionary* hdrsIn, NSString* urlStr, bool hasClientUdid) {
+  if (!url_wants_aligned_identity(urlStr)) return hdrsIn;
+  bool isIcloud = url_is_icloud_host(urlStr);
+  bool needAnisette = ![hdrsIn isKindOfClass:[NSDictionary class]] ||
+                      dict_get_ci(hdrsIn, @"X-Apple-I-MD") == nil ||
+                      dict_get_ci(hdrsIn, @"X-Apple-I-MD-M") == nil ||
+                      dict_get_ci(hdrsIn, @"X-Apple-I-MD-RINFO") == nil;
+  NSDictionary* fresh = needAnisette ? fetch_anisette_json(false) : nil;
+  NSString* ci = nil;
+  NSString* did = nil;
+  NSString* lu = nil;
+  NSString* srl = nil;
+  if (fresh) {
+    ci = fresh[@"X-Idroid-GSA-Client-Info"];
+    did = fresh[@"X-Idroid-GSA-Device-Id"];
+    lu = fresh[@"X-Apple-I-MD-LU"];
+    srl = fresh[@"X-Apple-I-SRL-NO"];
+  }
+  if (!ci || !did || !srl) (void)get_cached_gsa_identity(&ci, &did, &lu, &srl);
+  if (![ci isKindOfClass:[NSString class]] || ci.length == 0 ||
+      ![did isKindOfClass:[NSString class]] || did.length == 0) {
+    return hdrsIn;
+  }
+  NSMutableDictionary* m = [hdrsIn isKindOfClass:[NSDictionary class]]
+      ? [hdrsIn mutableCopy]
+      : [NSMutableDictionary dictionaryWithCapacity:12];
+  if (fresh) {
+    for (NSString* k in @[@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+                          @"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone", @"X-Apple-I-Locale"]) {
+      id v = fresh[k];
+      if ([v isKindOfClass:[NSString class]] && [(NSString*)v length] > 0 && dict_get_ci(m, k) == nil) {
+        dict_set_ci(m, k, v);
+      }
+    }
+  }
+  dict_set_ci(m, @"X-MMe-Client-Info", ci);
+  dict_set_ci(m, @"X-Mme-Device-Id", did);
+  dict_set_ci(m, @"X-Apple-I-Provisioning-Device-Id", did);
+  if (isIcloud) {
+    dict_set_ci(m, @"Device-UDID", did);
+    dict_set_ci(m, @"X-Apple-Device-Id", did);
+    if (hasClientUdid || dict_get_ci(m, @"X-Client-UDID") != nil) {
+      dict_set_ci(m, @"X-Client-UDID", did);
+    }
+    id md = dict_get_ci(m, @"X-Apple-I-MD");
+    id mdm = dict_get_ci(m, @"X-Apple-I-MD-M");
+    if ([md isKindOfClass:[NSString class]] && [(NSString*)md length] > 0 &&
+        [mdm isKindOfClass:[NSString class]] && [(NSString*)mdm length] > 0) {
+      dict_set_ci(m, @"X-Apple-MD", md);
+      dict_set_ci(m, @"X-Apple-MD-M", mdm);
+    }
+  }
+  if ([lu isKindOfClass:[NSString class]] && lu.length > 0) dict_set_ci(m, @"X-Apple-I-MD-LU", lu);
+  if ([srl isKindOfClass:[NSString class]] && srl.length > 0) dict_set_ci(m, @"X-Apple-I-SRL-NO", srl);
+  return [m copy];
+}
+
+static NSString* extract_task_url_and_udid(id task, bool* hasClientUdidOut) {
+  if (hasClientUdidOut) *hasClientUdidOut = false;
+  if (!task) return nil;
+  id req = [task respondsToSelector:@selector(currentRequest)]
+      ? ((id (*)(id, SEL))objc_msgSend)(task, @selector(currentRequest))
+      : nil;
+  if (!req && [task respondsToSelector:@selector(originalRequest)]) {
+    req = ((id (*)(id, SEL))objc_msgSend)(task, @selector(originalRequest));
+  }
+  if (![req isKindOfClass:[NSURLRequest class]]) return nil;
+  NSURLRequest* ur = (NSURLRequest*)req;
+  if (hasClientUdidOut) *hasClientUdidOut = ([ur valueForHTTPHeaderField:@"X-Client-UDID"] != nil);
+  return ur.URL.absoluteString;
+}
+
+static __thread int t_in_ak_sess_hook = 0;
+
+static NSDictionary* (*orig_ak_sess_hdrs_sync)(id, SEL, id) = nullptr;
+static NSDictionary* hook_ak_sess_hdrs_sync(id self, SEL _cmd, id req) {
+  NSDictionary* orig = orig_ak_sess_hdrs_sync ? orig_ak_sess_hdrs_sync(self, _cmd, req) : nil;
+  if (t_in_ak_sess_hook > 0 || ![req isKindOfClass:[NSURLRequest class]]) return orig;
+  NSURLRequest* ur = (NSURLRequest*)req;
+  NSString* us = ur.URL.absoluteString;
+  if (!url_wants_aligned_identity(us)) return orig;
+  t_in_ak_sess_hook++;
+  NSDictionary* aligned = align_appleid_header_dict(orig, us, [ur valueForHTTPHeaderField:@"X-Client-UDID"] != nil);
+  t_in_ak_sess_hook--;
+  return aligned;
+}
+
+static void (*orig_ak_sess_hdrs_async)(id, SEL, id, void (^)(NSDictionary*, NSError*)) = nullptr;
+static void hook_ak_sess_hdrs_async(id self, SEL _cmd, id req, void (^completion)(NSDictionary*, NSError*)) {
+  if (!orig_ak_sess_hdrs_async) {
+    if (completion) completion(nil, nil);
+    return;
+  }
+  if (t_in_ak_sess_hook > 0 || !completion || ![req isKindOfClass:[NSURLRequest class]]) {
+    orig_ak_sess_hdrs_async(self, _cmd, req, completion);
+    return;
+  }
+  NSURLRequest* ur = (NSURLRequest*)req;
+  NSString* us = [ur.URL.absoluteString copy];
+  if (!url_wants_aligned_identity(us)) {
+    orig_ak_sess_hdrs_async(self, _cmd, req, completion);
+    return;
+  }
+  bool hasClientUdid = ([ur valueForHTTPHeaderField:@"X-Client-UDID"] != nil);
+  void (^cb)(NSDictionary*, NSError*) = [completion copy];
+  t_in_ak_sess_hook++;
+  orig_ak_sess_hdrs_async(self, _cmd, req, ^(NSDictionary* hdrsIn, NSError* err) {
+    NSDictionary* aligned = err ? hdrsIn : align_appleid_header_dict(hdrsIn, us, hasClientUdid);
+    cb(aligned, err);
+  });
+  t_in_ak_sess_hook--;
+}
+
+static void (*orig_ak_sess_url_hdrs)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary*)) = nullptr;
+static void hook_ak_sess_url_hdrs(id self, SEL _cmd, id session, id task, id response,
+                                  void (^completionHandler)(BOOL, NSDictionary*)) {
+  if (!orig_ak_sess_url_hdrs) {
+    if (completionHandler) completionHandler(NO, nil);
+    return;
+  }
+  bool hasClientUdid = false;
+  NSString* us = (t_in_ak_sess_hook == 0 && completionHandler)
+      ? extract_task_url_and_udid(task, &hasClientUdid) : nil;
+  if (!url_wants_aligned_identity(us)) {
+    orig_ak_sess_url_hdrs(self, _cmd, session, task, response, completionHandler);
+    return;
+  }
+  NSString* urlCopy = [us copy];
+  void (^cb)(BOOL, NSDictionary*) = [completionHandler copy];
+  long respSt = [response isKindOfClass:[NSHTTPURLResponse class]]
+      ? static_cast<long>([(NSHTTPURLResponse*)response statusCode]) : -1L;
+  t_in_ak_sess_hook++;
+  orig_ak_sess_url_hdrs(self, _cmd, session, task, response, ^(BOOL shouldRetry, NSDictionary* hdrsIn) {
+    NSDictionary* out = shouldRetry ? align_appleid_header_dict(hdrsIn, urlCopy, hasClientUdid) : hdrsIn;
+    static std::atomic<uint32_t> s_aks_log{0};
+    if (s_aks_log.fetch_add(1, std::memory_order_relaxed) < 25 || url_is_icloud_host(urlCopy)) {
+      NSURL* pu = [NSURL URLWithString:urlCopy];
+      logf("AKAppleIDSession path=%s resp=%ld retry=%d out=[%s]",
+           pu.path.UTF8String ?: "/", respSt, shouldRetry ? 1 : 0,
+           join_key_names(out).UTF8String ?: "none");
+    }
+    cb(shouldRetry, out);
+  });
+  t_in_ak_sess_hook--;
+}
+
+static void (*orig_ak_sess_url_req_or_hdrs)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary*, NSURLRequest*)) = nullptr;
+static void hook_ak_sess_url_req_or_hdrs(id self, SEL _cmd, id session, id task, id response,
+                                         void (^completionHandler)(BOOL, NSDictionary*, NSURLRequest*)) {
+  if (!orig_ak_sess_url_req_or_hdrs) {
+    if (completionHandler) completionHandler(NO, nil, nil);
+    return;
+  }
+  bool hasClientUdid = false;
+  NSString* us = (t_in_ak_sess_hook == 0 && completionHandler)
+      ? extract_task_url_and_udid(task, &hasClientUdid) : nil;
+  if (!url_wants_aligned_identity(us)) {
+    orig_ak_sess_url_req_or_hdrs(self, _cmd, session, task, response, completionHandler);
+    return;
+  }
+  NSString* urlCopy = [us copy];
+  void (^cb)(BOOL, NSDictionary*, NSURLRequest*) = [completionHandler copy];
+  long respSt = [response isKindOfClass:[NSHTTPURLResponse class]]
+      ? static_cast<long>([(NSHTTPURLResponse*)response statusCode]) : -1L;
+  t_in_ak_sess_hook++;
+  orig_ak_sess_url_req_or_hdrs(self, _cmd, session, task, response,
+                               ^(BOOL shouldRetry, NSDictionary* hdrsIn, NSURLRequest* reqIn) {
+    NSDictionary* outHdrs = (shouldRetry && hdrsIn != nil)
+        ? align_appleid_header_dict(hdrsIn, urlCopy, hasClientUdid) : hdrsIn;
+    NSURLRequest* outReq = reqIn;
+    if (shouldRetry && [reqIn isKindOfClass:[NSURLRequest class]] &&
+        url_wants_aligned_identity(reqIn.URL.absoluteString)) {
+      NSMutableURLRequest* mreq = [reqIn isKindOfClass:[NSMutableURLRequest class]]
+          ? (NSMutableURLRequest*)reqIn : [reqIn mutableCopy];
+      if (mreq) {
+        align_webview_request(mreq);
+        outReq = mreq;
+      }
+    }
+    static std::atomic<uint32_t> s_aksr_log{0};
+    if (s_aksr_log.fetch_add(1, std::memory_order_relaxed) < 25 || url_is_icloud_host(urlCopy)) {
+      NSURL* pu = [NSURL URLWithString:urlCopy];
+      logf("AKAppleIDSession(reqOrHdrs) path=%s resp=%ld retry=%d hdrs=[%s] hasReq=%d",
+           pu.path.UTF8String ?: "/", respSt, shouldRetry ? 1 : 0,
+           join_key_names(outHdrs).UTF8String ?: "none", outReq != nil ? 1 : 0);
+    }
+    cb(shouldRetry, outHdrs, outReq);
+  });
+  t_in_ak_sess_hook--;
 }
 
 static void (*orig_ak_srl_sign_req)(id, SEL, NSMutableURLRequest*) = nullptr;
@@ -1644,6 +1862,24 @@ static void hook_ak_srl_sign_common(id self, SEL _cmd, NSMutableURLRequest* req)
 static void (*orig_rui_load_req)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_rui_load_req(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
+  if ([req isKindOfClass:[NSURLRequest class]] && req.URL) {
+    NSString* us = req.URL.absoluteString;
+    if (url_is_icloud_host(us) || url_is_gsa_host(us)) {
+      NSString* auth = [req valueForHTTPHeaderField:@"Authorization"];
+      NSString* authScheme = @"none";
+      if (auth.length > 0) {
+        NSRange sp = [auth rangeOfString:@" "];
+        authScheme = (sp.location != NSNotFound) ? [auth substringToIndex:sp.location] : @"raw";
+      }
+      logf("RUIReq %s %s%s auth=%s(%lu) hkeys=[%s]",
+           req.HTTPMethod.UTF8String ?: "?",
+           req.URL.host.UTF8String ?: "?",
+           req.URL.path.UTF8String ?: "/",
+           authScheme.UTF8String ?: "none",
+           static_cast<unsigned long>(auth.length),
+           join_key_names(req.allHTTPHeaderFields).UTF8String ?: "none");
+    }
+  }
   if (orig_rui_load_req) orig_rui_load_req(self, _cmd, req);
 }
 
@@ -1651,6 +1887,26 @@ static void (*orig_rui_load_req_main)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_rui_load_req_main(id self, SEL _cmd, NSMutableURLRequest* req) {
   align_webview_request(req);
   if (orig_rui_load_req_main) orig_rui_load_req_main(self, _cmd, req);
+}
+
+static void (*orig_rui_fail_err)(id, SEL, NSError*) = nullptr;
+static void hook_rui_fail_err(id self, SEL _cmd, NSError* error) {
+  if ([error isKindOfClass:[NSError class]]) {
+    NSString* path = @"?";
+    if ([self respondsToSelector:@selector(request)]) {
+      id req = ((id (*)(id, SEL))objc_msgSend)(self, @selector(request));
+      if ([req isKindOfClass:[NSURLRequest class]] && [(NSURLRequest*)req URL].path) {
+        path = [(NSURLRequest*)req URL].path;
+      }
+    }
+    id stObj = error.userInfo[@"statusCode"];
+    long httpSt = [stObj respondsToSelector:@selector(integerValue)] ? [stObj integerValue] : 0L;
+    logf("RUIHTTPRequest fail path=%s err=%s:%ld status=%ld",
+         path.UTF8String ?: "?",
+         error.domain.UTF8String ?: "none",
+         static_cast<long>(error.code), httpSt);
+  }
+  if (orig_rui_fail_err) orig_rui_fail_err(self, _cmd, error);
 }
 
 // AADeviceProvisioningSession -> exact keys @"mid_data" and @"otp_data"!
@@ -1669,8 +1925,6 @@ static NSDictionary* hook_aa_dev_prov_info(id self, SEL _cmd) {
   }
   return orig_aa_dev_prov_info ? orig_aa_dev_prov_info(self, _cmd) : nil;
 }
-
-static NSString* join_key_names(NSDictionary* d);
 
 // Optional loopback NAC/Absinthe test relay client (127.0.0.1:19836 via adb reverse).
 // When unreachable, fails fast with a 5s backoff and falls back to skipping local Absinthe
@@ -1994,19 +2248,34 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
     NSString* bkeys = @"none";
+    NSString* errId = @"none";
+    NSString* dlgType = @"none";
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if ([pl isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* pd = (NSDictionary*)pl;
+        bkeys = join_key_names(pd);
+        if (httpSt != 200) {
+          id eid = pd[@"ErrorID"] ?: pd[@"errorId"] ?: pd[@"localizedError"];
+          if ([eid isKindOfClass:[NSString class]] && [(NSString*)eid length] > 0 && [(NSString*)eid length] < 80) {
+            errId = (NSString*)eid;
+          }
+          id dt = pd[@"DialogType"];
+          if ([dt isKindOfClass:[NSString class]] && [(NSString*)dt length] > 0 && [(NSString*)dt length] < 64) {
+            dlgType = (NSString*)dt;
+          }
+        }
+      }
     }
-    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
+    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s errId=%s dlgType=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
          [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData*)data length] : 0UL,
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
-         mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
-         bkeys.UTF8String ?: "none");
+         mmeErr.UTF8String ?: "none", errId.UTF8String ?: "none", dlgType.UTF8String ?: "none",
+         rhkeys.UTF8String ?: "none", bkeys.UTF8String ?: "none");
   }
   return ret;
 }
@@ -2423,8 +2692,9 @@ static id rewrite_store_request(id req) {
   if (mode == AuthNativeMode::kMacFast || mode == AuthNativeMode::kFast) {
     NSURLComponents* comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     if (!comps) return req;
-    // Without the trailing slash Apple may answer with a redirect. NSURL.path leaves the slash out.
-    comps.path = @"/auth/v1/native/fast/";
+    // auth.itunes.apple.com returns HTTP 301/204/404 when /auth/v1/native/fast has a trailing slash;
+    // the canonical MZAuth endpoint takes no trailing slash.
+    comps.path = @"/auth/v1/native/fast";
     if (!comps.URL) return req;
     mreq.URL = comps.URL;
     if (mode == AuthNativeMode::kMacFast) {
@@ -2433,9 +2703,9 @@ static id rewrite_store_request(id req) {
       if (get_cached_gsa_identity(nullptr, nullptr, &lu) && lu.length > 0) {
         [mreq setValue:lu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
       }
-      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast/ + MacAppStore (dt:1)");
+      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast + MacAppStore (dt:1)");
     } else {
-      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast/");
+      logf("rewrite POST /auth/v1/native -> /auth/v1/native/fast");
     }
     return mreq;
   }
@@ -6796,8 +7066,13 @@ void install_all_hooks() {
     added += hook_method("AKAppleIDServerResourceLoadDelegate", "signRequest:", false, (IMP)hook_ak_srl_sign_req, (IMP*)&orig_ak_srl_sign_req);
     added += hook_method("AKAppleIDServerResourceLoadDelegate", "signRequest:withCompletionHandler:", false, (IMP)hook_ak_srl_sign_req_comp, (IMP*)&orig_ak_srl_sign_req_comp);
     added += hook_method("AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:", false, (IMP)hook_ak_srl_sign_common, (IMP*)&orig_ak_srl_sign_common);
+    added += hook_method("AKAppleIDSession", "appleIDHeadersForRequest:", false, (IMP)hook_ak_sess_hdrs_sync, (IMP*)&orig_ak_sess_hdrs_sync);
+    added += hook_method("AKAppleIDSession", "appleIDHeadersForRequest:completion:", false, (IMP)hook_ak_sess_hdrs_async, (IMP*)&orig_ak_sess_hdrs_async);
+    added += hook_method("AKAppleIDSession", "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", false, (IMP)hook_ak_sess_url_hdrs, (IMP*)&orig_ak_sess_url_hdrs);
+    added += hook_method("AKAppleIDSession", "URLSession:task:getAppleIDRequestOrHeadersForResponse:completionHandler:", false, (IMP)hook_ak_sess_url_req_or_hdrs, (IMP*)&orig_ak_sess_url_req_or_hdrs);
     added += hook_method("RUIHTTPRequest", "loadRequest:", false, (IMP)hook_rui_load_req, (IMP*)&orig_rui_load_req);
     added += hook_method("RUIHTTPRequest", "_loadRequestMain:", false, (IMP)hook_rui_load_req_main, (IMP*)&orig_rui_load_req_main);
+    added += hook_method("RUIHTTPRequest", "failWithError:", false, (IMP)hook_rui_fail_err, (IMP*)&orig_rui_fail_err);
 
     if (g_is_akd) {
       added += hook_method("AIASSession",
