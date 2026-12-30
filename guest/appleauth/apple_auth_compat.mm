@@ -120,7 +120,11 @@ bool g_wants_aa_hooks = false;
 bool g_wants_icloud_align = false;
 bool g_wants_aa_token_align = false;
 
+pthread_mutex_t g_sf_mu = PTHREAD_MUTEX_INITIALIZER;
 NSString* g_storefront = nil;
+bool g_storefront_explicit = false;
+int64_t g_storefront_ts_ms = 0;
+std::atomic<int> g_sf_refresh_inflight{0};
 
 pthread_mutex_t g_hook_mu = PTHREAD_MUTEX_INITIALIZER;
 std::atomic<int> g_in_add_image_register{0};
@@ -2547,6 +2551,247 @@ static NSDictionary* fetch_daemon_config() {
   return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary*)obj : nil;
 }
 
+static bool is_valid_storefront_str(NSString* sf) {
+  if (![sf isKindOfClass:[NSString class]]) return false;
+  NSUInteger len = sf.length;
+  if (len < 6 || len > 32) return false;
+  for (NSUInteger i = 0; i < len; ++i) {
+    unichar c = [sf characterAtIndex:i];
+    if (i < 6) {
+      if (c < '0' || c > '9') return false;
+    } else if (!((c >= '0' && c <= '9') || c == '-' || c == ',')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static NSString* storefront_prefix(NSString* sf) {
+  if (![sf isKindOfClass:[NSString class]] || sf.length < 6) return @"";
+  return [sf substringToIndex:6];
+}
+
+static NSString* storefront_for_country(NSString* cc) {
+  if (![cc isKindOfClass:[NSString class]]) return nil;
+  NSString* low = [[cc stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+  if (low.length != 2) return nil;
+  static NSDictionary<NSString*, NSString*>* kMap = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    kMap = @{
+      @"us": @"143441-1,29",  @"fr": @"143442-3,29",  @"de": @"143443-4,29",
+      @"gb": @"143444-2,29",  @"uk": @"143444-2,29",  @"at": @"143445-4,29",
+      @"be": @"143446-3,29",  @"fi": @"143447-1,29",  @"gr": @"143448-1,29",
+      @"ie": @"143449-2,29",  @"it": @"143450-7,29",  @"lu": @"143451-1,29",
+      @"nl": @"143452-10,29", @"pt": @"143453-1,29",  @"es": @"143454-8,29",
+      @"ca": @"143455-6,29",  @"se": @"143456-17,29", @"no": @"143457-1,29",
+      @"dk": @"143458-1,29",  @"ch": @"143459-4,29",  @"au": @"143460-27,29",
+      @"nz": @"143461-27,29", @"jp": @"143462-9,29",  @"hk": @"143463-19,29",
+      @"sg": @"143464-1,29",  @"cn": @"143465-19,29", @"kr": @"143466-13,29",
+      @"in": @"143467-1,29",  @"mx": @"143468-28,29", @"ru": @"143469-16,29",
+      @"tw": @"143470-19,29", @"vn": @"143471-1,29",  @"za": @"143472-1,29",
+      @"my": @"143473-1,29",  @"ph": @"143474-1,29",  @"th": @"143475-1,29",
+      @"id": @"143476-1,29",  @"pk": @"143477-1,29",  @"pl": @"143478-1,29",
+      @"sa": @"143479-1,29",  @"tr": @"143480-1,29",  @"ae": @"143481-1,29",
+      @"hu": @"143482-1,29",  @"cl": @"143483-28,29", @"ro": @"143487-1,29",
+      @"cz": @"143489-1,29",  @"il": @"143491-1,29",  @"ua": @"143492-1,29",
+      @"co": @"143501-28,29", @"br": @"143503-15,29", @"ar": @"143505-28,29",
+      @"mo": @"143515-19,29", @"eg": @"143516-1,29",  @"ng": @"143561-1,29",
+    };
+  });
+  return kMap[low];
+}
+
+static NSString* extract_string_from_acct_blob(const void* bytes, int len) {
+  if (!bytes || len <= 0 || len > 16384) return nil;
+  NSData* data = [NSData dataWithBytes:bytes length:static_cast<NSUInteger>(len)];
+  if (len >= 6 && memcmp(bytes, "bplist", 6) == 0) {
+    id pl = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
+    if ([pl isKindOfClass:[NSString class]]) return (NSString*)pl;
+    if ([pl isKindOfClass:[NSDictionary class]]) {
+      id objs = ((NSDictionary*)pl)[@"$objects"];
+      if ([objs isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray*)objs) {
+          if ([item isKindOfClass:[NSString class]] && ![(NSString*)item isEqualToString:@"$null"] &&
+              ![(NSString*)item hasPrefix:@"NS"]) {
+            return (NSString*)item;
+          }
+        }
+      }
+    }
+    return nil;
+  }
+  NSString* s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+  return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+static NSString* detect_storefront_from_accounts_db() {
+  static void* s_lib = nullptr;
+  static int (*fn_open_v2)(const char*, void**, int, const char*) = nullptr;
+  static int (*fn_busy_timeout)(void*, int) = nullptr;
+  static int (*fn_prepare_v2)(void*, const char*, int, void**, const char**) = nullptr;
+  static int (*fn_step)(void*) = nullptr;
+  static const void* (*fn_column_blob)(void*, int) = nullptr;
+  static int (*fn_column_bytes)(void*, int) = nullptr;
+  static int (*fn_finalize)(void*) = nullptr;
+  static int (*fn_close)(void*) = nullptr;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    s_lib = dlopen("/usr/lib/libsqlite3.dylib", RTLD_LAZY);
+    if (!s_lib) return;
+    fn_open_v2 = (int (*)(const char*, void**, int, const char*))dlsym(s_lib, "sqlite3_open_v2");
+    fn_busy_timeout = (int (*)(void*, int))dlsym(s_lib, "sqlite3_busy_timeout");
+    fn_prepare_v2 = (int (*)(void*, const char*, int, void**, const char**))dlsym(s_lib, "sqlite3_prepare_v2");
+    fn_step = (int (*)(void*))dlsym(s_lib, "sqlite3_step");
+    fn_column_blob = (const void* (*)(void*, int))dlsym(s_lib, "sqlite3_column_blob");
+    fn_column_bytes = (int (*)(void*, int))dlsym(s_lib, "sqlite3_column_bytes");
+    fn_finalize = (int (*)(void*))dlsym(s_lib, "sqlite3_finalize");
+    fn_close = (int (*)(void*))dlsym(s_lib, "sqlite3_close");
+  });
+  if (!fn_open_v2 || !fn_prepare_v2 || !fn_step || !fn_column_blob || !fn_column_bytes ||
+      !fn_finalize || !fn_close) {
+    return nil;
+  }
+  const char* dbPath = "/var/mobile/Library/Accounts/Accounts3.sqlite";
+  void* db = nullptr;
+  // SQLITE_OPEN_READONLY = 1
+  if (fn_open_v2(dbPath, &db, 1, nullptr) != 0 || !db) {
+    if (db) fn_close(db);
+    return nil;
+  }
+  if (fn_busy_timeout) fn_busy_timeout(db, 150);
+
+  NSString* found = nil;
+  auto query_first = [&](const char* sql) -> NSString* {
+    void* stmt = nullptr;
+    NSString* out = nil;
+    if (fn_prepare_v2(db, sql, -1, &stmt, nullptr) == 0 && stmt) {
+      // SQLITE_ROW = 100
+      if (fn_step(stmt) == 100) {
+        const void* blob = fn_column_blob(stmt, 0);
+        int blen = fn_column_bytes(stmt, 0);
+        out = extract_string_from_acct_blob(blob, blen);
+      }
+      fn_finalize(stmt);
+    }
+    return out;
+  };
+
+  NSString* acctSf = query_first(
+      "SELECT p.ZVALUE FROM ZACCOUNTPROPERTY p "
+      "JOIN ZACCOUNT a ON p.ZOWNER = a.Z_PK "
+      "JOIN ZACCOUNTTYPE t ON a.ZACCOUNTTYPE = t.Z_PK "
+      "WHERE t.ZIDENTIFIER = 'com.apple.account.iTunesStore' "
+      "AND a.ZUSERNAME IS NOT NULL AND a.ZUSERNAME != 'local' "
+      "AND p.ZKEY IN ('storefrontID', 'storefront') "
+      "ORDER BY a.ZACTIVE DESC, a.Z_PK DESC LIMIT 1");
+  if (is_valid_storefront_str(acctSf)) {
+    found = acctSf;
+  }
+  if (!found) {
+    NSString* cc = query_first(
+        "SELECT p.ZVALUE FROM ZACCOUNTPROPERTY p "
+        "JOIN ZACCOUNT a ON p.ZOWNER = a.Z_PK "
+        "WHERE p.ZKEY = 'appleIDCountryCode' "
+        "ORDER BY a.ZACTIVE DESC, a.Z_PK DESC LIMIT 1");
+    NSString* mapped = storefront_for_country(cc);
+    if (is_valid_storefront_str(mapped)) {
+      found = mapped;
+    }
+  }
+  fn_close(db);
+  return found;
+}
+
+static void apply_daemon_config_dict(NSDictionary* cfg) {
+  if (!cfg) return;
+  id sf = cfg[@"storefront"];
+  id exp = cfg[@"storefront_explicit"];
+  bool isExp = [exp respondsToSelector:@selector(boolValue)] ? [exp boolValue] : false;
+  pthread_mutex_lock(&g_sf_mu);
+  if ([sf isKindOfClass:[NSString class]] && is_valid_storefront_str((NSString*)sf)) {
+    g_storefront = [(NSString*)sf copy];
+    g_storefront_explicit = isExp;
+  } else if (!g_storefront) {
+    g_storefront = [NSString stringWithUTF8String:kDefaultStorefront];
+  }
+  g_storefront_ts_ms = monotonic_ms();
+  pthread_mutex_unlock(&g_sf_mu);
+}
+
+static void update_storefront_and_persist(NSString* sf, const char* reason, bool if_unset) {
+  if (!is_valid_storefront_str(sf)) return;
+  NSString* clean = [sf stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  bool changed = false;
+  pthread_mutex_lock(&g_sf_mu);
+  if (if_unset && g_storefront_explicit) {
+    pthread_mutex_unlock(&g_sf_mu);
+    return;
+  }
+  if (!g_storefront || ![g_storefront isEqualToString:clean] || !g_storefront_explicit) {
+    g_storefront = [clean copy];
+    g_storefront_explicit = true;
+    g_storefront_ts_ms = monotonic_ms();
+    changed = true;
+  }
+  pthread_mutex_unlock(&g_sf_mu);
+  if (!changed) return;
+
+  logf("auto storefront -> %s (reason=%s if_unset=%d)",
+       clean.UTF8String ?: "?", reason ? reason : "?", if_unset ? 1 : 0);
+  NSString* sfCopy = [clean copy];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    @autoreleasepool {
+      NSDictionary* payload = @{
+        @"storefront": sfCopy,
+        @"if_unset": @(if_unset),
+      };
+      NSData* jdata = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+      if (jdata.length > 0) {
+        int st = 0;
+        std::vector<uint8_t> resp;
+        (void)local_http("POST", "/v1/config", "application/json", jdata.bytes, jdata.length, &st, resp);
+      }
+    }
+  });
+}
+
+static NSString* current_storefront(bool sync_refresh, bool* explicit_out = nullptr) {
+  int64_t now = monotonic_ms();
+  bool need_refresh = false;
+  NSString* sf = nil;
+  bool is_exp = false;
+  pthread_mutex_lock(&g_sf_mu);
+  sf = g_storefront;
+  is_exp = g_storefront_explicit;
+  if (!sf || (now - g_storefront_ts_ms) > (sync_refresh ? 1000LL : 3000LL)) {
+    need_refresh = true;
+  }
+  pthread_mutex_unlock(&g_sf_mu);
+
+  if (need_refresh) {
+    if (sync_refresh) {
+      NSDictionary* cfg = fetch_daemon_config();
+      if (cfg) apply_daemon_config_dict(cfg);
+      pthread_mutex_lock(&g_sf_mu);
+      sf = g_storefront;
+      is_exp = g_storefront_explicit;
+      pthread_mutex_unlock(&g_sf_mu);
+    } else if (g_sf_refresh_inflight.exchange(1, std::memory_order_acq_rel) == 0) {
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+          NSDictionary* cfg = fetch_daemon_config();
+          if (cfg) apply_daemon_config_dict(cfg);
+        }
+        g_sf_refresh_inflight.store(0, std::memory_order_release);
+      });
+    }
+  }
+  if (!sf) sf = [NSString stringWithUTF8String:kDefaultStorefront];
+  if (explicit_out) *explicit_out = is_exp;
+  return sf;
+}
+
 static AuthNativeMode read_auth_native_mode() {
   NSDictionary* cfg = fetch_daemon_config();
   id val = cfg ? cfg[@"auth_native_mode"] : nil;
@@ -2656,6 +2901,16 @@ static void rewrite_buy_as_redownload(NSMutableURLRequest* req) {
 static bool dd_is_buy_path(NSString* path);
 static bool dd_is_store_buy_host(NSString* host);
 
+static bool is_storefront_aligned_host(NSString* host) {
+  if (![host isKindOfClass:[NSString class]] || host.length == 0) return false;
+  NSString* low = host.lowercaseString;
+  return [low isEqualToString:@"itunes.apple.com"] ||
+         [low hasSuffix:@".itunes.apple.com"] ||
+         [low isEqualToString:@"apps.apple.com"] ||
+         [low hasSuffix:@".apps.apple.com"] ||
+         [low hasPrefix:@"amp-api"];
+}
+
 static id rewrite_store_request(id req) {
   if (!g_is_store_proc || !req || ![req isKindOfClass:[NSURLRequest class]]) return req;
   NSURLRequest* urlReq = (NSURLRequest*)req;
@@ -2664,15 +2919,56 @@ static id rewrite_store_request(id req) {
   NSString* host = url.host;
   NSString* path = url.path;
   if (!url || !method || !host || !path) return req;
-  if ([method caseInsensitiveCompare:@"POST"] != NSOrderedSame) return req;
+
+  NSMutableURLRequest* mreq = nil;
+  auto ensure_mreq = [&]() -> NSMutableURLRequest* {
+    if (!mreq) mreq = [urlReq mutableCopy];
+    return mreq;
+  };
+
+  // 0) Keep X-Apple-Store-Front aligned with the active account / daemon storefront
+  //    (prevents stale local CN 143465-19,29 cache from overriding a US/JP/HK account).
+  if (is_storefront_aligned_host(host)) {
+    bool isAuthEndpoint = ([host caseInsensitiveCompare:@"auth.itunes.apple.com"] == NSOrderedSame &&
+                           ([path isEqualToString:@"/auth/v1/native"] ||
+                            [path isEqualToString:@"/auth/v1/native/fast"]));
+    bool sfExplicit = false;
+    NSString* curSf = current_storefront(isAuthEndpoint, &sfExplicit);
+    if (!sfExplicit && isAuthEndpoint) {
+      NSString* dbSf = detect_storefront_from_accounts_db();
+      if (is_valid_storefront_str(dbSf)) {
+        update_storefront_and_persist(dbSf, "auth-pre-check-db", true);
+        curSf = dbSf;
+        sfExplicit = true;
+      }
+    }
+    if (sfExplicit && is_valid_storefront_str(curSf)) {
+      NSString* reqSf = [urlReq valueForHTTPHeaderField:@"X-Apple-Store-Front"];
+      if (reqSf.length > 0 && ![storefront_prefix(reqSf) isEqualToString:storefront_prefix(curSf)]) {
+        if (ensure_mreq()) {
+          [mreq setValue:curSf forHTTPHeaderField:@"X-Apple-Store-Front"];
+          logf("aligned storefront header %s -> %s on %s%s",
+               reqSf.UTF8String ?: "none", curSf.UTF8String ?: "?",
+               host.UTF8String ?: "?", path.UTF8String ?: "/");
+        }
+      } else if (reqSf.length == 0 && isAuthEndpoint) {
+        if (ensure_mreq()) {
+          [mreq setValue:curSf forHTTPHeaderField:@"X-Apple-Store-Front"];
+        }
+      }
+    }
+  }
+
+  if ([method caseInsensitiveCompare:@"POST"] != NSOrderedSame) {
+    return mreq ?: req;
+  }
 
   // 1) buyProduct on *-buy.itunes.apple.com and confirmBuy on *-buylite.itunes.apple.com:
   //    Use MacAppStore (dt:1) UA to match our SAP-200 / mz_at0 / X-Token (dt:1) session and
   //    12-hex store_guid + kbsync(hardware6). Live-verified to return HTTP 200 st=0 songs=1
   //    dp=0 (plaintext universal iOS IPA from iosapps.itunes.apple.com) + sinfs=1!
   if (g_is_appstored && dd_is_store_buy_host(host) && dd_is_buy_path(path)) {
-    NSMutableURLRequest* mreq = [urlReq mutableCopy];
-    if (!mreq) return req;
+    if (!ensure_mreq()) return req;
     [mreq setValue:kMacStoreBuyUA forHTTPHeaderField:@"User-Agent"];
     [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-Device"];
     [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-OS-Version"];
@@ -2682,20 +2978,19 @@ static id rewrite_store_request(id req) {
   }
 
   // 2) Store auth: /auth/v1/native -> /auth/v1/native/fast + MacAppStore (dt:1) UA
-  if ([host caseInsensitiveCompare:@"auth.itunes.apple.com"] != NSOrderedSame) return req;
-  if (![path isEqualToString:@"/auth/v1/native"]) return req;
+  if ([host caseInsensitiveCompare:@"auth.itunes.apple.com"] != NSOrderedSame) return mreq ?: req;
+  if (![path isEqualToString:@"/auth/v1/native"]) return mreq ?: req;
 
   AuthNativeMode mode = read_auth_native_mode();
-  if (mode == AuthNativeMode::kOff) return req;
-  NSMutableURLRequest* mreq = [urlReq mutableCopy];
-  if (!mreq) return req;
+  if (mode == AuthNativeMode::kOff) return mreq ?: req;
+  if (!ensure_mreq()) return req;
   if (mode == AuthNativeMode::kMacFast || mode == AuthNativeMode::kFast) {
     NSURLComponents* comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
-    if (!comps) return req;
+    if (!comps) return mreq ?: req;
     // auth.itunes.apple.com returns HTTP 301/204/404 when /auth/v1/native/fast has a trailing slash;
     // the canonical MZAuth endpoint takes no trailing slash.
     comps.path = @"/auth/v1/native/fast";
-    if (!comps.URL) return req;
+    if (!comps.URL) return mreq ?: req;
     mreq.URL = comps.URL;
     if (mode == AuthNativeMode::kMacFast) {
       [mreq setValue:kMacStoreUA forHTTPHeaderField:@"User-Agent"];
@@ -2714,7 +3009,7 @@ static id rewrite_store_request(id req) {
     logf("rewrite POST /auth/v1/native User-Agent -> iTunes/12.13");
     return mreq;
   }
-  return req;
+  return mreq ?: req;
 }
 
 static bool is_thinning_header_name(NSString* k) {
@@ -4304,7 +4599,7 @@ static void dd_extract_buy_context_from_task(id task, uint64_t* itemIdOut, uint6
     }
   }
 
-  if (!sf.length) sf = g_storefront ?: [NSString stringWithUTF8String:kDefaultStorefront];
+  if (!sf.length) sf = current_storefront(false);
   if (itemIdOut) *itemIdOut = itemId;
   if (evidOut) *evidOut = evid;
   if (dsidOut) *dsidOut = dsid;
@@ -4461,7 +4756,7 @@ static bool dd_fetch_plaintext_ipa(uint64_t itemId, uint64_t evid, uint64_t dsid
     logf("PlaintextIPA skip item=%llu (no dsid)", static_cast<unsigned long long>(itemId));
     return false;
   }
-  if (!sf.length) sf = g_storefront ?: [NSString stringWithUTF8String:kDefaultStorefront];
+  if (!sf.length) sf = current_storefront(false);
   if (!buyHost.length) buyHost = @"p25-buy.itunes.apple.com";
 
   char hexGuid[48] = "";
@@ -5931,15 +6226,18 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
         else if ([pd[@"kbsync"] isKindOfClass:[NSString class]]) bkb = "str";
       }
     }
-    logf("StoreReq %s %s%s ct=%s sig=%lu guid=%s pp=%s kb=%s ck=[%s] ua=%.80s hkeys=[%s] body=%lu bkeys=[%s]",
+    NSString* reqSfHdr = [ur valueForHTTPHeaderField:@"X-Apple-Store-Front"] ?: @"none";
+    logf("StoreReq %s %s%s sf=%s ct=%s sig=%lu guid=%s pp=%s kb=%s ck=[%s] ua=%.80s hkeys=[%s] body=%lu bkeys=[%s]",
          ur.HTTPMethod.UTF8String ?: "?", host.UTF8String ?: "?", path.UTF8String ?: "/",
+         reqSfHdr.UTF8String ?: "none",
          ct.UTF8String ?: "none", static_cast<unsigned long>(sigHdr.length),
          bguid.UTF8String ?: "none", bpp.UTF8String ?: "none", bkb,
          ckNames.UTF8String ?: "none",
          ua.UTF8String ?: "none", hkeys.UTF8String ?: "none",
          static_cast<unsigned long>(bd.length), bkeys.UTF8String ?: "none");
   }
-  if ((want_api_tok || want_store_trace || cfgAuthBody != nil) && h2 != nil) {
+  bool want_sf_hdr = is_storefront_aligned_host(host);
+  if ((want_api_tok || want_store_trace || want_sf_hdr || cfgAuthBody != nil) && h2 != nil) {
     void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
     NSString* hostCopy = [host copy];
     NSString* pathCopy = [path copy];
@@ -5959,6 +6257,15 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
       if (want_api_tok && result && [result respondsToSelector:sel_registerName("data")]) {
         NSData* d = ((NSData* (*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
         capture_api_token(d);
+      }
+      if (want_sf_hdr && result && [result respondsToSelector:sel_registerName("response")]) {
+        id r = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("response"));
+        if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+          NSString* setSf = [(NSHTTPURLResponse*)r valueForHTTPHeaderField:@"X-Set-Apple-Store-Front"];
+          if (is_valid_storefront_str(setSf)) {
+            update_storefront_and_persist(setSf, "http-set-storefront", false);
+          }
+        }
       }
       if (want_store_trace) {
         long httpSt = 0;
@@ -6025,6 +6332,13 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
                   if ([dt isKindOfClass:[NSString class]]) dlgTitle = (NSString*)dt;
                 }
                 if ([pd[@"customerMessage"] isKindOfClass:[NSString class]]) custMsg = pd[@"customerMessage"];
+                id sfBody = pd[@"storeFront"];
+                if (!sfBody && [pd[@"accountInfo"] isKindOfClass:[NSDictionary class]]) {
+                  sfBody = ((NSDictionary*)pd[@"accountInfo"])[@"storeFront"];
+                }
+                if ([sfBody isKindOfClass:[NSString class]] && is_valid_storefront_str((NSString*)sfBody)) {
+                  update_storefront_and_persist((NSString*)sfBody, "store-resp-plist", false);
+                }
                 NSArray* list = [pd[@"songList"] isKindOfClass:[NSArray class]] ? pd[@"songList"]
                               : ([pd[@"items"] isKindOfClass:[NSArray class]] ? pd[@"items"] : nil);
                 if (list) {
@@ -6051,8 +6365,20 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
           NSDictionary* ui = e.userInfo;
           id sc = ui[@"AMSStatusCode"];
           if ([sc respondsToSelector:@selector(integerValue)]) errHttp = [sc integerValue];
-          id ed = ui[@"AMSDescription"] ?: ui[@"NSLocalizedFailureReason"] ?: e.localizedDescription;
-          if ([ed isKindOfClass:[NSString class]]) errDesc = (NSString*)ed;
+          id ed = ui[@"AMSDescription"] ?: ui[@"AMSFailureReason"] ?: ui[@"NSLocalizedFailureReason"] ?: e.localizedDescription;
+          id srvCode = ui[@"AMSServerErrorCode"];
+          id under = ui[NSUnderlyingErrorKey];
+          NSString* baseDesc = [ed isKindOfClass:[NSString class]] ? (NSString*)ed : @"nil";
+          if (srvCode || [under isKindOfClass:[NSError class]]) {
+            NSString* scStr = srvCode ? [srvCode description] : @"-";
+            NSString* uStr = [under isKindOfClass:[NSError class]]
+                ? [NSString stringWithFormat:@"%@:%ld", ((NSError*)under).domain ?: @"?",
+                   static_cast<long>(((NSError*)under).code)]
+                : @"-";
+            errDesc = [NSString stringWithFormat:@"%@,srv=%@,u=%@", baseDesc, scStr, uStr];
+          } else {
+            errDesc = baseDesc;
+          }
         }
         logf("StoreResp host=%s path=%s http=%ld bytes=%lu ct=%s setck=[%s] keys=[%s] fail=%ld st=%ld errNo=%ld errKey=%s acct=%d tok=%d clr=%d items=%d dp=%lu dlg=%d act=%s(len=%lu) ra=%s msg=%s dlgTxt=%s err=%s:%ld(http=%ld,%s)",
              hostCopy.UTF8String ?: "?", pathCopy.UTF8String ?: "/", httpSt, dlen,
@@ -6249,35 +6575,96 @@ static id hook_acd_moc(id self, SEL _cmd) {
   return ctx;
 }
 
-// Storefront fallback getters (only when orig returns nil!)
+static bool is_local_itunes_account(id account) {
+  if (!account) return false;
+  SEL localSel = sel_registerName("ams_isLocalAccount");
+  if ([account respondsToSelector:localSel] &&
+      ((BOOL (*)(id, SEL))objc_msgSend)(account, localSel)) {
+    return true;
+  }
+  if ([account respondsToSelector:sel_registerName("username")]) {
+    id u = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("username"));
+    if ([u isKindOfClass:[NSString class]] && [(NSString*)u isEqualToString:@"local"]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void (*orig_acct_set_prop)(id, SEL, id, id) = nullptr;
+static void hook_acct_set_prop(id self, SEL _cmd, id value, id key) {
+  if (orig_acct_set_prop) orig_acct_set_prop(self, _cmd, value, key);
+  if (![key isKindOfClass:[NSString class]] || ![value isKindOfClass:[NSString class]]) return;
+  NSString* k = (NSString*)key;
+  NSString* v = (NSString*)value;
+  if ([k isEqualToString:@"appleIDCountryCode"]) {
+    NSString* sf = storefront_for_country(v);
+    if (is_valid_storefront_str(sf)) {
+      update_storefront_and_persist(sf, "acct-country-code", false);
+    }
+  } else if (([k isEqualToString:@"storefrontID"] || [k isEqualToString:@"storefront"]) &&
+             !is_local_itunes_account(self) && is_valid_storefront_str(v)) {
+    update_storefront_and_persist(v, "acct-storefront-prop", false);
+  }
+}
+
+// Storefront getters: keep local account & bag caches aligned with active account / daemon storefront
+static id resolve_account_storefront(id account, id was) {
+  bool sfExplicit = false;
+  NSString* cur = current_storefront(false, &sfExplicit);
+  if (is_local_itunes_account(account)) {
+    if (sfExplicit && is_valid_storefront_str(cur)) return cur;
+    return was ?: cur;
+  }
+  if ([was isKindOfClass:[NSString class]] && is_valid_storefront_str((NSString*)was)) {
+    if (!sfExplicit || ![storefront_prefix((NSString*)was) isEqualToString:storefront_prefix(cur)]) {
+      update_storefront_and_persist((NSString*)was, "active-itunes-account", false);
+    }
+    return was;
+  }
+  return was ?: cur;
+}
+
+static id resolve_bag_storefront(id was) {
+  bool sfExplicit = false;
+  NSString* cur = current_storefront(false, &sfExplicit);
+  if (sfExplicit && is_valid_storefront_str(cur)) {
+    if (![was isKindOfClass:[NSString class]] ||
+        ![storefront_prefix((NSString*)was) isEqualToString:storefront_prefix(cur)]) {
+      return cur;
+    }
+  }
+  return was ?: cur;
+}
+
 static id (*orig_ams_storefront)(id, SEL) = nullptr;
 static id hook_ams_storefront(id self, SEL _cmd) {
   id was = orig_ams_storefront ? orig_ams_storefront(self, _cmd) : nil;
-  return was ?: g_storefront;
+  return resolve_account_storefront(self, was);
 }
 
 static id (*orig_ams_storefront_media)(id, SEL, id) = nullptr;
 static id hook_ams_storefront_media(id self, SEL _cmd, id mediaType) {
   id was = orig_ams_storefront_media ? orig_ams_storefront_media(self, _cmd, mediaType) : nil;
-  return was ?: g_storefront;
+  return resolve_account_storefront(self, was);
 }
 
 static id (*orig_cached_storefront)(id, SEL) = nullptr;
 static id hook_cached_storefront(id self, SEL _cmd) {
   id was = orig_cached_storefront ? orig_cached_storefront(self, _cmd) : nil;
-  return was ?: g_storefront;
+  return resolve_bag_storefront(was);
 }
 
 static id (*orig_bag_storefront_fixed)(id, SEL, id) = nullptr;
 static id hook_bag_storefront_fixed(id self, SEL _cmd, id mediaType) {
   id was = orig_bag_storefront_fixed ? orig_bag_storefront_fixed(self, _cmd, mediaType) : nil;
-  return was ?: g_storefront;
+  return resolve_bag_storefront(was);
 }
 
 static id (*orig_bag_storefront_active)(id, SEL, id) = nullptr;
 static id hook_bag_storefront_active(id self, SEL _cmd, id mediaType) {
   id was = orig_bag_storefront_active ? orig_bag_storefront_active(self, _cmd, mediaType) : nil;
-  return was ?: g_storefront;
+  return resolve_bag_storefront(was);
 }
 
 // Local iTunes account & cookie deadlock guards
@@ -7129,6 +7516,10 @@ void install_all_hooks() {
     added += hook_method("CDPDStateMachine", "shouldAllowCDPEnrollment", false, (IMP)hook_cdpd_allow_enroll, (IMP*)&orig_cdpd_allow_enroll);
   }
 
+  if (g_is_auth_proc || g_is_store_proc) {
+    added += hook_method("ACAccount", "setAccountProperty:forKey:", false, (IMP)hook_acct_set_prop, (IMP*)&orig_acct_set_prop);
+  }
+
   if (g_is_store_proc) {
     // Disable AppSSO & HTTP/3 on amp-api/mzstatic
     added += hook_method("NSMutableURLRequest", "initWithURL:cachePolicy:timeoutInterval:", false, (IMP)hook_mreq_initURL, (IMP*)&orig_mreq_initURL);
@@ -7157,6 +7548,11 @@ void install_all_hooks() {
       added += hook_method("BRAccountNotificationPlugin", "account:willChangeWithType:inStore:oldAccount:", false, (IMP)hook_br_will_change, (IMP*)&orig_br_will_change);
       added += hook_method("BRAccountNotificationPlugin", "account:didChangeWithType:inStore:oldAccount:", false, (IMP)hook_br_did_change, (IMP*)&orig_br_did_change);
       added += hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false, (IMP)hook_fp_devtype_dt1, nullptr);
+      added += hook_method("ACAccount", "ams_storefront", false, (IMP)hook_ams_storefront, (IMP*)&orig_ams_storefront);
+      added += hook_method("ACAccount", "ams_storefrontForMediaType:", false, (IMP)hook_ams_storefront_media, (IMP*)&orig_ams_storefront_media);
+      added += hook_method("AMSBagNetworkDataSource", "cachedStorefront", false, (IMP)hook_cached_storefront, (IMP*)&orig_cached_storefront);
+      added += hook_method("AMSBagFixedAccountProvider", "bagStorefrontForAccountMediaType:", false, (IMP)hook_bag_storefront_fixed, (IMP*)&orig_bag_storefront_fixed);
+      added += hook_method("AMSBagActiveAccountProvider", "bagStorefrontForAccountMediaType:", false, (IMP)hook_bag_storefront_active, (IMP*)&orig_bag_storefront_active);
       added += hook_method("AMSURLSession", "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false, (IMP)hook_sess_create, (IMP*)&orig_sess_create);
       added += hook_method("AMSAuthenticateTask", "performAuthentication", false, (IMP)hook_ams_auth_perform, (IMP*)&orig_ams_auth_perform);
     } else {
@@ -7289,13 +7685,24 @@ static void on_image_added(const struct mach_header*, intptr_t) {
 }
 
 void load_storefront() {
-  NSString* parsed = nil;
   NSDictionary* cfg = fetch_daemon_config();
-  id sf = cfg ? cfg[@"storefront"] : nil;
-  if ([sf isKindOfClass:[NSString class]] && [(NSString*)sf length] > 0) {
-    parsed = [(NSString*)sf copy];
+  if (cfg) {
+    apply_daemon_config_dict(cfg);
+  } else {
+    pthread_mutex_lock(&g_sf_mu);
+    if (!g_storefront) g_storefront = [NSString stringWithUTF8String:kDefaultStorefront];
+    pthread_mutex_unlock(&g_sf_mu);
   }
-  g_storefront = (parsed && parsed.length > 0) ? parsed : [NSString stringWithUTF8String:kDefaultStorefront];
+  bool isExp = false;
+  pthread_mutex_lock(&g_sf_mu);
+  isExp = g_storefront_explicit;
+  pthread_mutex_unlock(&g_sf_mu);
+  if (!isExp) {
+    NSString* detected = detect_storefront_from_accounts_db();
+    if (is_valid_storefront_str(detected)) {
+      update_storefront_and_persist(detected, "accounts-db-init", true);
+    }
+  }
 }
 
 bool name_in(const char* name, const char* const* list, size_t count) {
@@ -7351,7 +7758,7 @@ static void auth_compat_init(void) {
 
   if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd) return;
 
-  if (g_is_store_proc) load_storefront();
+  if (g_is_store_proc || g_is_auth_proc) load_storefront();
 
   logf("v%s loaded in pid=%d uid=%u (auth=%d store=%d akd=%d sf=%s)",
        IDROID_PKG_VERSION, getpid(), getuid(), g_is_auth_proc, g_is_store_proc, g_is_akd,

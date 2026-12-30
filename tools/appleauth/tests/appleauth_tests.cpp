@@ -186,9 +186,19 @@ void test_routes_and_reprovision() {
     response = daemon.route({"GET", "/v1/configurator/status", {}, {}}, false);
     assert(response.status == 200 && response.body.find("\"authenticated\":false") != std::string::npos);
 
-    // Config endpoint (storefront & auth_native_mode)
+    // Config endpoint (storefront, country auto-mapping, if_unset & auth_native_mode)
     response = daemon.route({"GET", "/v1/config", {}, {}}, false);
-    assert(response.status == 200 && response.body.find("143465-19,29") != std::string::npos);
+    assert(response.status == 200 && response.body.find("143465-19,29") != std::string::npos &&
+           response.body.find("\"storefront_explicit\":false") != std::string::npos);
+    const std::string cc_body = R"({"country":"US"})";
+    response = daemon.route({"POST", "/v1/config", {{"content-type", "application/json"}},
+                             std::vector<std::uint8_t>(cc_body.begin(), cc_body.end())}, false);
+    assert(response.status == 200 && response.body.find("143441-1,29") != std::string::npos &&
+           response.body.find("\"storefront_explicit\":true") != std::string::npos);
+    const std::string unset_body = R"({"country":"JP","if_unset":true})";
+    response = daemon.route({"POST", "/v1/config", {{"content-type", "application/json"}},
+                             std::vector<std::uint8_t>(unset_body.begin(), unset_body.end())}, false);
+    assert(response.status == 200 && response.body.find("143441-1,29") != std::string::npos);
     const std::string cfg_body = R"({"storefront":"143441-1,29","auth_native_mode":"mac-fast"})";
     response = daemon.route({"POST", "/v1/config", {{"content-type", "application/json"}},
                              std::vector<std::uint8_t>(cfg_body.begin(), cfg_body.end())}, false);

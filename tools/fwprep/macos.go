@@ -909,7 +909,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.audioaccessoryd":                              true,
 	"com.apple.routined":                                     true,
 	"com.apple.amsaccountsd":                                 true,
-	"com.apple.amsengagementd":                               true,
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
 	"com.apple.ScreenTimeAgent":                              true,

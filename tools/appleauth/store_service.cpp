@@ -290,6 +290,46 @@ std::string country_code_for_storefront(std::string_view sf) {
     return "cn";
 }
 
+std::string storefront_for_country_code(std::string_view cc_raw) {
+    const std::string cc = lower_ascii(trim_ascii(cc_raw));
+    if (cc.empty()) return {};
+    static constexpr std::pair<const char*, const char*> kCcMap[] = {
+        {"us", "143441-1,29"},  {"fr", "143442-3,29"},  {"de", "143443-4,29"},
+        {"gb", "143444-2,29"},  {"uk", "143444-2,29"},  {"at", "143445-4,29"},
+        {"be", "143446-3,29"},  {"fi", "143447-1,29"},  {"gr", "143448-1,29"},
+        {"ie", "143449-2,29"},  {"it", "143450-7,29"},  {"lu", "143451-1,29"},
+        {"nl", "143452-10,29"}, {"pt", "143453-1,29"},  {"es", "143454-8,29"},
+        {"ca", "143455-6,29"},  {"se", "143456-17,29"}, {"no", "143457-1,29"},
+        {"dk", "143458-1,29"},  {"ch", "143459-4,29"},  {"au", "143460-27,29"},
+        {"nz", "143461-27,29"}, {"jp", "143462-9,29"},  {"hk", "143463-19,29"},
+        {"sg", "143464-1,29"},  {"cn", "143465-19,29"}, {"kr", "143466-13,29"},
+        {"in", "143467-1,29"},  {"mx", "143468-28,29"}, {"ru", "143469-16,29"},
+        {"tw", "143470-19,29"}, {"vn", "143471-1,29"},  {"za", "143472-1,29"},
+        {"my", "143473-1,29"},  {"ph", "143474-1,29"},  {"th", "143475-1,29"},
+        {"id", "143476-1,29"},  {"pk", "143477-1,29"},  {"pl", "143478-1,29"},
+        {"sa", "143479-1,29"},  {"tr", "143480-1,29"},  {"ae", "143481-1,29"},
+        {"hu", "143482-1,29"},  {"cl", "143483-28,29"}, {"ro", "143487-1,29"},
+        {"cz", "143489-1,29"},  {"il", "143491-1,29"},  {"ua", "143492-1,29"},
+        {"co", "143501-28,29"}, {"br", "143503-15,29"}, {"ar", "143505-28,29"},
+        {"mo", "143515-19,29"}, {"eg", "143516-1,29"},  {"ng", "143561-1,29"},
+    };
+    for (const auto& [code, sf] : kCcMap) {
+        if (cc == code) return sf;
+    }
+    return {};
+}
+
+bool is_valid_storefront(std::string_view sf) {
+    if (sf.size() < 6 || sf.size() > 32) return false;
+    for (int i = 0; i < 6; ++i) {
+        if (sf[i] < '0' || sf[i] > '9') return false;
+    }
+    for (char c : sf) {
+        if (!((c >= '0' && c <= '9') || c == '-' || c == ',')) return false;
+    }
+    return true;
+}
+
 std::string format_cookie_map(const std::map<std::string, std::string>& jar) {
     std::string out;
     for (const auto& [k, v] : jar) {
@@ -1346,6 +1386,11 @@ HttpResponse StoreService::handle_configurator_auth(const std::vector<std::uint8
                 cfg_session_ = sess;
                 cfg_signed_in_at_ = std::chrono::steady_clock::now();
                 save_configurator_session_locked();
+                if (is_valid_storefront(sess.storefront)) {
+                    (void)write_file_atomic_0600(storefront_path(),
+                                                 sess.storefront.data(),
+                                                 sess.storefront.size());
+                }
             }
             logger_.write("configurator authenticated dsid=" + sess.dsid);
             ipa::Json j = ipa::Json::object();
@@ -1844,11 +1889,15 @@ HttpResponse StoreService::handle_configurator_acquire(const std::vector<std::ui
 HttpResponse StoreService::handle_config_get() {
     std::lock_guard lock(mutex_);
     std::string storefront = kDefaultStorefront;
+    bool storefront_explicit = false;
     std::string mode = kDefaultAuthNativeMode;
     std::vector<std::uint8_t> raw;
     if (read_file_bytes_limited(storefront_path(), raw) && !raw.empty()) {
         const std::string s = trim_ascii(std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size()));
-        if (!s.empty()) storefront = s;
+        if (!s.empty()) {
+            storefront = s;
+            storefront_explicit = true;
+        }
     }
     if (read_file_bytes_limited(auth_native_mode_path(), raw) && !raw.empty()) {
         const std::string m = trim_ascii(std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size()));
@@ -1857,6 +1906,7 @@ HttpResponse StoreService::handle_config_get() {
     ipa::Json j = ipa::Json::object();
     j.set("ok", true);
     j.set("storefront", storefront);
+    j.set("storefront_explicit", storefront_explicit);
     j.set("auth_native_mode", mode);
     return make_json_resp(200, j);
 }
@@ -1867,14 +1917,36 @@ HttpResponse StoreService::handle_config_post(const std::vector<std::uint8_t>& b
         const ipa::Json doc = ipa::Json::parse(text);
         if (!doc.is_object()) return make_error_resp(400, "invalid JSON body");
         std::lock_guard lock(mutex_);
+        bool if_unset = false;
+        if (const auto* iu = doc.get("if_unset"); iu && iu->as_bool()) {
+            if_unset = *iu->as_bool();
+        }
+        bool has_existing_sf = false;
+        {
+            std::vector<std::uint8_t> cur;
+            if (read_file_bytes_limited(storefront_path(), cur) && !cur.empty()) {
+                has_existing_sf = !trim_ascii(std::string_view(
+                    reinterpret_cast<const char*>(cur.data()), cur.size())).empty();
+            }
+        }
+        std::string next_sf;
+        bool clear_sf = false;
         if (const auto* sf = doc.get("storefront"); sf && sf->as_string()) {
             const std::string v = trim_ascii(*sf->as_string());
             if (v.empty()) {
-                std::error_code ec;
-                std::filesystem::remove(storefront_path(), ec);
-            } else {
-                (void)write_file_atomic_0600(storefront_path(), v.data(), v.size());
+                clear_sf = true;
+            } else if (is_valid_storefront(v)) {
+                next_sf = v;
             }
+        } else if (const auto* cc = doc.get("country"); cc && cc->as_string()) {
+            next_sf = storefront_for_country_code(*cc->as_string());
+        }
+        if (clear_sf && !if_unset) {
+            std::error_code ec;
+            std::filesystem::remove(storefront_path(), ec);
+        } else if (!next_sf.empty() && (!if_unset || !has_existing_sf)) {
+            (void)write_file_atomic_0600(storefront_path(), next_sf.data(), next_sf.size());
+            logger_.write("storefront updated -> " + next_sf);
         }
         if (const auto* mode = doc.get("auth_native_mode"); mode && mode->as_string()) {
             const std::string v = trim_ascii(*mode->as_string());
