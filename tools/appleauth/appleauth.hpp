@@ -150,6 +150,12 @@ struct DaemonConfig {
     std::function<void(std::chrono::milliseconds)> sleeper;
 };
 
+void install_iosstore_http_client(std::shared_ptr<HttpTransport> transport);
+std::shared_ptr<NacSigner> make_iosstore_nac_signer(std::shared_ptr<HttpTransport> transport,
+                                                    std::string device_id,
+                                                    std::string hardware_hex,
+                                                    std::filesystem::path state_dir);
+
 class Daemon {
   public:
     explicit Daemon(DaemonConfig config);

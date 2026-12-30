@@ -424,9 +424,9 @@
     <string name="settings_packages_downloading">正在下载 Irisin 和 Procursus 引导环境… %1$d%%</string>
     <string name="settings_packages_download_failed">无法下载 Irisin 和 Procursus 引导环境，Irisin 保持关闭。\n\n%1$s</string>
     <string name="settings_apple_auth">Apple 帐户登录</string>
-    <string name="settings_apple_auth_detail">下次启动时使用本地 Anisette 服务</string>
+    <string name="settings_apple_auth_detail">下次启动时使用内置本地 Anisette 与 iCloud 资格签名服务</string>
     <string name="settings_apple_auth_confirm">启用 Apple 帐户登录？</string>
-    <string name="settings_apple_auth_warning">此服务会连接 Apple 以预置此设备。此设备上的其他应用可能访问本地服务端口。需要设备资格验证的登录可能会失败。</string>
+    <string name="settings_apple_auth_warning">此服务会连接 Apple 以预置此设备并按需获取资格签名运行时。此设备上的其他应用可能访问本地服务端口。</string>
     <string name="settings_apple_auth_enable">启用</string>
     <string name="settings_apple_auth_reset">重置 Apple 帐户身份</string>
     <string name="settings_apple_auth_reset_detail">清除 Apple 帐户登录使用的本地身份</string>

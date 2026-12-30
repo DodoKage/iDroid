@@ -439,7 +439,10 @@ class MbedTlsTransport final : public HttpTransport {
     }
     TransportResponse request(const TransportRequest& request) override {
         const auto target = parse_url(request.url);
-        if (use_system_roots_ && target && target->host == "gsa.apple.com") {
+        const bool is_apple_pki_host =
+            target && (target->host == "gsa.apple.com" || target->host == "setup.icloud.com" ||
+                       target->host.ends_with(".apple.com") || target->host.ends_with(".icloud.com"));
+        if (use_system_roots_ && is_apple_pki_host && target->host != "www.apple.com") {
             // GSA uses the Apple Inc. Root published at www.apple.com/certificateauthority/.
             // Some Linux and Android stores only have the public Web PKI roots.
             std::call_once(root_once_, [this] {
@@ -461,7 +464,7 @@ class MbedTlsTransport final : public HttpTransport {
         const auto parsed = parse_url(request.url);
         if (!parsed || parsed->scheme != "https") throw std::runtime_error("Apple URL is not HTTPS");
         if (parsed->host != "gsa.apple.com" && !parsed->host.ends_with(".apple.com") &&
-            !parsed->host.ends_with(".cdn-apple.com")) {
+            !parsed->host.ends_with(".icloud.com") && !parsed->host.ends_with(".cdn-apple.com")) {
             throw std::runtime_error("Apple URL host rejected");
         }
         mbedtls_net_context net;
@@ -492,7 +495,9 @@ class MbedTlsTransport final : public HttpTransport {
             // CONNECT still requires a trusted certificate for the destination.
             if (ca_result < 0 || certificate.raw.p == nullptr)
                 throw std::runtime_error("no usable TLS trust roots");
-            if (parsed->host == "gsa.apple.com" && !apple_root_.empty() &&
+            if ((parsed->host == "gsa.apple.com" || parsed->host == "setup.icloud.com" ||
+                 parsed->host.ends_with(".apple.com") || parsed->host.ends_with(".icloud.com")) &&
+                !apple_root_.empty() &&
                 mbedtls_x509_crt_parse_der(&certificate, apple_root_.data(), apple_root_.size()) != 0)
                 throw std::runtime_error("invalid Apple root certificate");
             const auto proxy = no_proxy_for(parsed->host) ? std::nullopt : proxy_endpoint();
@@ -502,7 +507,7 @@ class MbedTlsTransport final : public HttpTransport {
                                     MBEDTLS_NET_PROTO_TCP) != 0) {
                 throw std::runtime_error("HTTPS connection failed");
             }
-            timeval timeout{10, 0};
+            timeval timeout{30, 0};
             setsockopt(net.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
             setsockopt(net.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
             if (proxy) {
@@ -553,9 +558,9 @@ class MbedTlsTransport final : public HttpTransport {
                                parsed->host + "\r\nConnection: close\r\n";
             bool content_length = false;
             for (const auto& [name, value] : request.headers) {
-                if (lower_header_name(name) == "host" || lower_header_name(name) == "content-length") {
-                    if (lower_header_name(name) == "content-length") content_length = true;
-                }
+                const auto lower = lower_header_name(name);
+                if (lower == "host" || lower == "connection") continue;
+                if (lower == "content-length") content_length = true;
                 wire += name + ": " + value + "\r\n";
             }
             if (!content_length && request.method != "GET" && request.method != "HEAD") {
@@ -1125,7 +1130,12 @@ Daemon::Daemon(DaemonConfig config)
         };
     }
     if (!config_.transport) config_.transport = std::make_shared<MbedTlsTransport>(config_.ca_bundle);
-    store_.load_or_create();
+    const auto identity = store_.load_or_create();
+    if (!config_.nac_signer && config_.nac_port != 0) {
+        install_iosstore_http_client(config_.transport);
+        config_.nac_signer = make_iosstore_nac_signer(
+            config_.transport, identity.device_id, identity.hardware_hash, config_.state_dir);
+    }
 }
 
 Daemon::~Daemon() {
@@ -1405,8 +1415,6 @@ HttpResponse Daemon::absinthe_response(std::string_view content_type,
     } catch (const std::exception&) {
         return json_response(400, error_json("invalid absinthe request"));
     }
-    // Store SAP signatures are not NAC signatures. Keep the route unavailable
-    // unless the caller supplies a NAC implementation (a test double in CTest).
     if (!config_.nac_signer) return json_response(503, error_json("NAC signer is unavailable"));
     try {
         const auto result = config_.nac_signer->sign(input);

@@ -88,10 +88,24 @@ void test_routes_and_reprovision() {
     auto transport = std::make_shared<TestTransport>();
     config.transport = transport;
     {
-        Daemon unconfigured(config);
+        DaemonConfig disabled_nac = config;
+        disabled_nac.nac_port = 0;
+        Daemon unconfigured(disabled_nac);
         const auto unavailable = unconfigured.route({"POST", "/absinthe-sign", {}, {'x'}}, true);
         assert(unavailable.status == 503 && unavailable.body.find("signature") == std::string::npos);
         assert(!unconfigured.nac_ready() && transport->requests.empty());
+    }
+    {
+        auto offline_transport = std::make_shared<TestTransport>();
+        DaemonConfig offline_nac = config;
+        offline_nac.transport = offline_transport;
+        Daemon offline_daemon(offline_nac);
+        const auto failed = offline_daemon.route({"POST", "/absinthe-sign", {}, {'x'}}, true);
+        assert(failed.status == 503 && failed.body.find("signature") == std::string::npos);
+        assert(!offline_daemon.nac_ready());
+#if defined(IDROID_APPLEAUTH_HAS_IOSSTORE) && defined(IDROID_APPLEAUTH_HAS_UNICORN)
+        assert(!offline_transport->requests.empty());
+#endif
     }
     config.nac_signer = std::make_shared<TestNacSigner>();
     Daemon daemon(config);

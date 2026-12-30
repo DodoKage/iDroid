@@ -1,19 +1,15 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 
-The daemon fetches these dependencies into the ignored work/src/appleauth-deps directory.
-No dependency source or generated output is committed here.
+Third-party components fetched and built by scripts/build-appleauth.sh:
 
-apple-auth/apple-auth
-  Revision 98c862f7bebc8283a9b87f1578e703f0765dc81d
-  License MIT
-  The local patch in patches/apple-auth-per-dsid.patch is GPL-3.0-or-later and is applied to
-  this MIT project at build time.
-
-Mbed-TLS/mbedtls
-  Release 3.6.2
-  Source archive SHA-256 8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca
-  License Apache-2.0
-
-tiann/iauth
-  Clean-room design reference for the Apple Account protocol.
-  License GPL-3.0-or-later. No iauth source or Apple binary is included in this repository.
+- apple-auth/apple-auth (commit 98c862f7bebc8283a9b87f1578e703f0765dc81d, MIT License)
+  ADI provisioning and Apple Account / Store request signing core, with local
+  per-DSID store provisioning patch tools/appleauth/patches/apple-auth-per-dsid.patch.
+- Mbed-TLS/mbedtls (v3.6.2, Apache-2.0 License)
+  TLS 1.2/1.3 HTTPS transport, X.509 certificate verification, and crypto primitives.
+- WindySha/iOSStore (commit 9883225cbacb7af257477d009eaa2ef1dda2abba, MIT License)
+  Remote APFS/AEA/dyld-cache extraction, ARM64 Mach-O image loading, and SAP/NAC runtime helpers.
+- unicorn-engine/unicorn (v2.1.1, commit d568885d64c89db5b9a722f0c1bef05aa92f84ca, GPL-2.0-or-later)
+  AArch64 CPU emulation for standalone on-device Absinthe / NAC qualification.
+- Architecture and on-device NAC shim conventions adapted from tiann/iauth
+  (GPL-3.0-or-later).

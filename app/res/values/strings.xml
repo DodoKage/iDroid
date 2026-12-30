@@ -429,9 +429,9 @@
     <string name="settings_packages_downloading">Downloading Irisin and the Procursus bootstrap… %1$d%%</string>
     <string name="settings_packages_download_failed">Could not download Irisin and the Procursus bootstrap. Irisin stays off.\n\n%1$s</string>
     <string name="settings_apple_auth">Apple Account sign-in</string>
-    <string name="settings_apple_auth_detail">Use the local Anisette service on the next boot</string>
+    <string name="settings_apple_auth_detail">Use the built-in local Anisette and iCloud qualification service on the next boot</string>
     <string name="settings_apple_auth_confirm">Enable Apple Account sign-in?</string>
-    <string name="settings_apple_auth_warning">The service contacts Apple to provision this device. Other apps on this device may access its local ports. Sign-in that requires device qualification may fail.</string>
+    <string name="settings_apple_auth_warning">The service contacts Apple to provision this device and fetch the qualification runtime on demand. Other apps on this device may access its local ports.</string>
     <string name="settings_apple_auth_enable">Enable</string>
     <string name="settings_apple_auth_reset">Reset Apple Account identity</string>
     <string name="settings_apple_auth_reset_detail">Clear the local identity used for Apple Account sign-in</string>
