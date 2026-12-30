@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+diff --git a/include/apple_auth/client.hpp b/include/apple_auth/client.hpp
+index 02b2fe0..a214780 100644
+--- a/include/apple_auth/client.hpp
++++ b/include/apple_auth/client.hpp
+@@ -187,2 +187,6 @@ class StoreClient {
+     APPLE_AUTH_CLIENT_EXPORT Headers headers();
++    // Select a persisted Store ADI profile for a numeric account DSID. Empty selection keeps
++    // the historical adi.pb profile. Profiles are isolated so one daemon can serve several
++    // Apple accounts without replacing another account's AMD material.
++    APPLE_AUTH_CLIENT_EXPORT Headers headers_for_dsid(std::uint64_t dsid);
+     APPLE_AUTH_CLIENT_EXPORT StoreSession login(const std::string& email,
+diff --git a/src/client/store.cpp b/src/client/store.cpp
+index 1995b03..af98aa8 100644
+--- a/src/client/store.cpp
++++ b/src/client/store.cpp
+@@ -428,3 +428,14 @@ struct StoreClient::Impl {
+     std::optional<SapSession> sap;
+-
++    std::optional<std::uint64_t> selected_dsid;
++    std::string profile_name() const {
++        if (!selected_dsid) return "adi.pb";
++        return "adi-" + std::to_string(*selected_dsid) + ".pb";
++    }
++    void load_selected_profile() {
++        const auto name = profile_name();
++        if (!storage.exists(name)) return;
++        profile = Profile::import_file(storage.read(name), hardware, name);
++        require(profile->kind() == ProfileKind::store, "Wrong Store profile kind");
++    }
++    // Loading happens after hardware binding has been restored.
+     Impl(StateStorage state, ClientOptions config, StoreProtocol selected)
+@@ -466,6 +477,4 @@ struct StoreClient::Impl {
+         std::copy(binding.begin(), binding.end(), hardware.begin());
+-        if (protocol != StoreProtocol::configurator &&
+-            storage.exists("adi.pb")) {
+-            profile = Profile::import_file(storage.read("adi.pb"), hardware, "adi.pb");
+-            require(profile->kind() == ProfileKind::store, "Wrong Store profile kind");
++        if (protocol != StoreProtocol::configurator) {
++            load_selected_profile();
+         }
+@@ -621,3 +630,4 @@ struct StoreClient::Impl {
+         auto completed = pending.finish(binary(finished, "settingInfo"), key);
+-        storage.write("adi.pb", completed.export_file(hardware, "adi.pb"));
++        const auto name = profile_name();
++        storage.write(name, completed.export_file(hardware, name));
+         profile = std::move(completed);
+@@ -690,3 +700,12 @@ Headers StoreClient::headers() {
+ }
+-
++Headers StoreClient::headers_for_dsid(std::uint64_t dsid) {
++    require(dsid != 0, "Store DSID must be nonzero");
++    if (impl_->selected_dsid != dsid) {
++        impl_->selected_dsid = dsid;
++        impl_->profile.reset();
++        impl_->load_selected_profile();
++    }
++    return impl_->headers();
++}
++// The selected DSID is part of the Store profile filename.
+ StoreSession StoreClient::login_with_pet(const std::string& email,

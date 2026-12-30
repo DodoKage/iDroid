@@ -1,0 +1,19 @@
+SPDX-License-Identifier: GPL-3.0-or-later
+
+The daemon fetches these dependencies into the ignored work/src/appleauth-deps directory.
+No dependency source or generated output is committed here.
+
+apple-auth/apple-auth
+  Revision 98c862f7bebc8283a9b87f1578e703f0765dc81d
+  License MIT
+  The local patch in patches/apple-auth-per-dsid.patch is GPL-3.0-or-later and is applied to
+  this MIT project at build time.
+
+Mbed-TLS/mbedtls
+  Release 3.6.2
+  Source archive SHA-256 8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca
+  License Apache-2.0
+
+tiann/iauth
+  Clean-room design reference for the Apple Account protocol.
+  License GPL-3.0-or-later. No iauth source or Apple binary is included in this repository.

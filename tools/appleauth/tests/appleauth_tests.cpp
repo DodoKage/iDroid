@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "../appleauth.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <span>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace idroid::appleauth;
+
+#include <apple_auth/core.hpp>
+#include <apple_auth/store_core.hpp>
+
+namespace {
+
+class TestNacSigner final : public NacSigner {
+  public:
+    NacResult sign(const std::vector<std::uint8_t>& input) override {
+        return NacResult{input, std::vector<std::uint8_t>{'s', 'e', 's', 's'}};
+    }
+};
+
+class TestTransport final : public HttpTransport {
+  public:
+    TransportResponse request(const TransportRequest& request) override {
+        requests.push_back(request);
+        return TransportResponse{503, request.url, {}, {}};
+    }
+    std::vector<TransportRequest> requests;
+};
+
+std::filesystem::path temporary_directory() {
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("idroid-appleauth-test-" + std::to_string(static_cast<long long>(getpid())));
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    std::filesystem::create_directories(root, error);
+    assert(!error);
+    return root;
+}
+
+void test_base64() {
+    const std::vector<std::uint8_t> input{'i', 'D', 'r', 'o', 'i', 'd'};
+    const auto encoded = base64_encode(input);
+    assert(encoded == "aURyb2lk");
+    const auto decoded = base64_decode(encoded);
+    assert(decoded && *decoded == input);
+    assert(!base64_decode("bad"));
+}
+
+void test_identity_persistence_and_serial() {
+    const auto root = temporary_directory();
+    IdentityStore first(root, "SERIAL-1");
+    const auto identity = first.load_or_create();
+    assert(identity.schema == 2);
+    assert(identity.serial_number == "SERIAL-1");
+    assert(std::filesystem::is_regular_file(root / "identity.json"));
+    IdentityStore second(root, "SERIAL-2");
+    const auto aligned = second.load_or_create();
+    assert(aligned.device_id == identity.device_id);
+    assert(aligned.serial_number == "SERIAL-2");
+    assert(!second.gsa_profile_valid());
+    std::ofstream(root / "md_1234.bin") << "stale";
+    assert(std::filesystem::is_regular_file(root / "md_1234.bin"));
+    second.reset();
+    assert(!std::filesystem::exists(root / "identity.json"));
+    assert(!std::filesystem::exists(root / "md_1234.bin"));
+    std::filesystem::remove_all(root);
+}
+
+void test_routes_and_reprovision() {
+    const auto root = temporary_directory();
+    DaemonConfig config;
+    config.state_dir = root;
+    for (auto& delay : config.backoff.delays) delay = std::chrono::milliseconds(0);
+    auto now = std::chrono::steady_clock::time_point{};
+    config.monotonic_clock = [&] { return now; };
+    config.sleeper = [](std::chrono::milliseconds) {};
+    auto transport = std::make_shared<TestTransport>();
+    config.transport = transport;
+    {
+        Daemon unconfigured(config);
+        const auto unavailable = unconfigured.route({"POST", "/absinthe-sign", {}, {'x'}}, true);
+        assert(unavailable.status == 503 && unavailable.body.find("signature") == std::string::npos);
+        assert(!unconfigured.nac_ready() && transport->requests.empty());
+    }
+    config.nac_signer = std::make_shared<TestNacSigner>();
+    Daemon daemon(config);
+    auto response = daemon.route({"GET", "/health", {}, {}}, false);
+    assert(response.status == 200 && response.body.find("\"schema\"") == std::string::npos);
+    response = daemon.route({"GET", "/", {}, {}}, false);
+    assert(response.status == 503 && response.body.find("GSA provisioning unavailable") != std::string::npos);
+    assert(transport->requests.size() == 1);
+    assert(transport->requests.front().method == "GET");
+    assert(transport->requests.front().url.find("gsa.apple.com/grandslam/GsService2/lookup") != std::string::npos);
+    assert(transport->requests.front().headers.at("X-Apple-I-TimeZone") == "UTC");
+    response = daemon.route({"GET", "/v1/store/headers?dsid=1234", {}, {}}, false);
+    assert(response.status == 503 && !std::filesystem::exists(root / "md_1234.bin"));
+    response = daemon.route({"POST", "/v1/store/kbsync", {}, {}}, false);
+    assert(response.status == 200 && response.body.find("kbsync") != std::string::npos);
+    response = daemon.route({"POST", "/reprovision", {}, {}}, false);
+    assert(response.status == 503 && response.body.find("GSA provisioning unavailable") != std::string::npos);
+    for (int i = 0; i < 5; ++i) {
+        response = daemon.route({"POST", "/reprovision", {}, {}}, false);
+        assert(response.status == 503);
+    }
+    response = daemon.route({"POST", "/reprovision", {}, {}}, false);
+    assert(response.status == 429);
+    now += std::chrono::seconds(61);
+    response = daemon.route({"POST", "/reprovision", {}, {}}, false);
+    assert(response.status == 503);
+    response = daemon.route({"POST", "/absinthe-sign", {}, {'x'}}, true);
+    assert(response.status == 200 && response.body ==
+           R"({"ok":true,"signature":"eA==","session_info":"c2Vzcw=="})");
+    response = daemon.route({"POST", "/absinthe-sign", {{"content-type", "application/json"}},
+                            std::vector<std::uint8_t>{'{', '"', 'd', 'a', 't', 'a', '"', ':', '"',
+                                                       'e', 'A', '=', '=', '"', '}'}}
+                            , true);
+    assert(response.status == 200 && response.body ==
+           R"({"ok":true,"signature":"eA==","session_info":"c2Vzcw=="})");
+    for (const auto& path : {"/health", "/", "/reprovision"}) {
+        assert(daemon.route({"PUT", path, {}, {}}, false).status == 405);
+    }
+    assert(daemon.route({"GET", "/absinthe-sign", {}, {}}, true).status == 405);
+    assert(daemon.route({"POST", "/absinthe-sign", {}, {'x'}}, false).status == 404);
+    assert(daemon.route({"GET", "/", {}, {}}, true).status == 404);
+    response = daemon.route({"GET", "/missing", {}, {}}, false);
+    assert(response.status == 404);
+    response = daemon.route({"", "", {}, {}}, false);
+    assert(response.status == 400);
+    response = daemon.route({"POST", "/absinthe-sign", {{"content-type", "application/json"}},
+                            std::vector<std::uint8_t>{'{', '"', 'd', 'a', 't', 'a', '"', ':', '"',
+                                                       '!', '"', '}'}}
+                            , true);
+    assert(response.status == 400);
+    std::filesystem::remove_all(root);
+}
+
+void test_log_rotation() {
+    const auto root = temporary_directory();
+    DaemonConfig config;
+    config.state_dir = root;
+    config.log_file = root / "log.txt";
+    Daemon daemon(config);
+    for (int i = 0; i < 60000; ++i) daemon.route({"GET", "/health", {}, {}}, false);
+    assert(std::filesystem::exists(root / "log.txt"));
+    assert(std::filesystem::exists(root / "log.txt.1"));
+    std::ifstream input(root / "log.txt");
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    assert(text.find("X-Apple-I-MD") == std::string::npos);
+    std::filesystem::remove_all(root);
+}
+
+void test_apple_auth_core() {
+    const auto hardware20 = apple_auth::local_hardware_id();
+    const std::span<const std::uint8_t> hardware6(hardware20.data(), 6);
+    const auto packet = apple_auth::generate_kbsync(123456, hardware6);
+    assert(packet.size() == 212);
+    assert(std::any_of(packet.begin(), packet.end(), [](std::uint8_t byte) { return byte != 0; }));
+    assert(apple_auth::time_counter(1700000000) != 0);
+}
+
+} // namespace
+
+int main() {
+    test_base64();
+    test_identity_persistence_and_serial();
+    test_routes_and_reprovision();
+    test_log_rotation();
+    test_apple_auth_core();
+    return 0;
+}
