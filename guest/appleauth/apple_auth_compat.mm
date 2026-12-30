@@ -333,34 +333,101 @@ static NSString *idroid_nac_signature_for_data(NSData *data) {
     return idroid_string_from_c(nac.signature);
 }
 
+static NSDictionary *idroid_anisette_header_dict(const idroid_anisette_t *values) {
+    NSMutableDictionary *headers = [[NSMutableDictionary alloc] initWithCapacity:4];
+    if (values == NULL) return headers;
+    if (values->x_apple_i_md[0] != '\0')
+        [headers setObject:idroid_string_from_c(values->x_apple_i_md) forKey:@"X-Apple-I-MD"];
+    if (values->x_apple_i_md_m[0] != '\0')
+        [headers setObject:idroid_string_from_c(values->x_apple_i_md_m) forKey:@"X-Apple-I-MD-M"];
+    if (values->x_apple_i_md_rinfo[0] != '\0')
+        [headers setObject:idroid_string_from_c(values->x_apple_i_md_rinfo) forKey:@"X-Apple-I-MD-RINFO"];
+    if (values->x_apple_i_md_lu[0] != '\0')
+        [headers setObject:idroid_string_from_c(values->x_apple_i_md_lu) forKey:@"X-Apple-I-MD-LU"];
+    return headers;
+}
+
+static NSDictionary *idroid_build_baa_anisette_headers(id self) {
+    NSMutableDictionary *headers = [[NSMutableDictionary alloc] initWithCapacity:4];
+    idroid_anisette_t values;
+    BOOL have_values = idroid_get_anisette_values(&values, YES);
+    SEL orig_sel = sel_registerName("anisetteHeaders");
+    IMP orig_imp = self == nil ? NULL : idroid_original_imp(self, orig_sel);
+    if (orig_imp != NULL && t_in_baa_attestation == 0) {
+        ++t_in_baa_attestation;
+        id orig = ((id (*)(id, SEL))orig_imp)(self, orig_sel);
+        --t_in_baa_attestation;
+        if ([orig isKindOfClass:[NSDictionary class]]) {
+            for (id key in (NSDictionary *)orig) {
+                if (![key isKindOfClass:[NSString class]]) continue;
+                NSString *lower = [(NSString *)key lowercaseString];
+                if ([lower hasPrefix:@"x-apple-baa-"] ||
+                    [lower isEqualToString:@"x-apple-i-device-type"]) continue;
+                id val = [(NSDictionary *)orig objectForKey:key];
+                if (val != nil) [headers setObject:val forKey:key];
+            }
+        }
+    }
+    if (have_values) {
+        if ([headers objectForKey:@"X-Apple-I-MD"] == nil && values.x_apple_i_md[0] != '\0')
+            [headers setObject:idroid_string_from_c(values.x_apple_i_md) forKey:@"X-Apple-I-MD"];
+        if ([headers objectForKey:@"X-Apple-I-MD-M"] == nil && values.x_apple_i_md_m[0] != '\0')
+            [headers setObject:idroid_string_from_c(values.x_apple_i_md_m) forKey:@"X-Apple-I-MD-M"];
+        if ([headers objectForKey:@"X-Apple-I-MD-RINFO"] == nil && values.x_apple_i_md_rinfo[0] != '\0')
+            [headers setObject:idroid_string_from_c(values.x_apple_i_md_rinfo) forKey:@"X-Apple-I-MD-RINFO"];
+        if (values.x_apple_i_md_lu[0] != '\0')
+            [headers setObject:idroid_string_from_c(values.x_apple_i_md_lu) forKey:@"X-Apple-I-MD-LU"];
+    }
+    return headers;
+}
+
 static id idroid_make_attestation_data(void) {
     Class cls = objc_getClass("AKBAAAttestationData");
     idroid_anisette_t values;
     id data;
     id anisette;
+    SEL exclude_selector;
     SEL update_selector;
     IMP update_imp;
     if (cls == Nil) return nil;
-    pthread_mutex_lock(&g_anisette_lock);
-    values = g_latest_anisette;
-    pthread_mutex_unlock(&g_anisette_lock);
-    if (values.x_apple_i_md[0] == '\0') {
-        (void)idroid_fetch_anisette();
-        pthread_mutex_lock(&g_anisette_lock);
-        values = g_latest_anisette;
-        pthread_mutex_unlock(&g_anisette_lock);
-    }
+    if (!idroid_get_anisette_values(&values, NO)) return nil;
     data = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
     data = data == nil ? nil : ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("init"));
     if (data == nil) return nil;
-    anisette = (values.x_apple_i_md[0] != '\0' && values.x_apple_i_md_m[0] != '\0')
-        ? idroid_make_anisette_data(&values) : nil;
+    exclude_selector = sel_registerName("setClientOrHostExcludesBAA:");
+    if ([data respondsToSelector:exclude_selector]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(data, exclude_selector, YES);
+    }
+    anisette = idroid_make_anisette_data(&values);
     update_selector = sel_registerName("updateFromAnisetteData:");
     update_imp = idroid_original_imp(data, update_selector);
     if (anisette != nil && update_imp != NULL && t_in_baa_attestation == 0) {
         ++t_in_baa_attestation;
         ((void (*)(id, SEL, id))update_imp)(data, update_selector, anisette);
         --t_in_baa_attestation;
+    }
+    return data;
+}
+
+static id idroid_make_legacy_attestation_data(void) {
+    Class cls = objc_getClass("AKAttestationData");
+    idroid_anisette_t values;
+    NSDictionary *headers;
+    id data;
+    SEL init_dict;
+    if (cls == Nil) return nil;
+    if (!idroid_get_anisette_values(&values, NO)) return nil;
+    headers = idroid_anisette_header_dict(&values);
+    data = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+    if (data == nil) return nil;
+    init_dict = sel_registerName("initWithDictionary:");
+    if ([data respondsToSelector:init_dict]) {
+        return ((id (*)(id, SEL, id))objc_msgSend)(data, init_dict, headers);
+    }
+    data = ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("init"));
+    if (data != nil) {
+        @try { [data setValue:headers forKey:@"attestationHeaders"]; }
+        @catch (NSException *ignored) { (void)ignored; }
     }
     return data;
 }
@@ -440,6 +507,16 @@ static BOOL idroid_AKNativeAnisetteService_isProcessExempted(id self, SEL select
 }
 
 static NSDictionary *idroid_AKBAAAttestationData_allHeaders(id self, SEL selector) {
+    (void)selector;
+    return idroid_build_baa_anisette_headers(self);
+}
+
+static NSDictionary *idroid_AKBAAAttestationData_anisetteHeaders(id self, SEL selector) {
+    (void)selector;
+    return idroid_build_baa_anisette_headers(self);
+}
+
+static NSDictionary *idroid_AKBAAAttestationData_baaAttestationHeaders(id self, SEL selector) {
     (void)self; (void)selector;
     return @{};
 }
@@ -515,8 +592,13 @@ static void idroid_AKProvision_attestationDevice(id self, SEL selector, id devic
                                                  id request_data,
                                                  idroid_object_completion_t completion) {
     (void)self; (void)selector; (void)device; (void)request_data;
-    id attestation = idroid_make_attestation_data();
-    if (completion != nil) completion(attestation, attestation == nil ? idroid_protocol_error(@"BAA attestation unavailable") : nil);
+    id attestation = idroid_make_legacy_attestation_data();
+    if (completion != nil) completion(attestation, attestation == nil ? idroid_protocol_error(@"Attestation unavailable") : nil);
+}
+
+static id idroid_AKProvision_anisetteSync(id self, SEL selector, id device, BOOL provision) {
+    (void)self; (void)selector; (void)device; (void)provision;
+    return idroid_fetch_anisette();
 }
 
 static void idroid_AKProvision_fetchContext(id self, SEL selector, id context, BOOL provision,
@@ -657,6 +739,27 @@ static void idroid_AKController_legacy(id self, SEL selector, NSString *dsid,
     idroid_complete_anisette(completion);
 }
 
+static id idroid_AKController_attestationError(id self, SEL selector, id request_data, NSError **error) {
+    (void)self; (void)selector; (void)request_data;
+    id attestation = idroid_make_attestation_data();
+    if (error != NULL) *error = attestation == nil ? idroid_protocol_error(@"BAA attestation unavailable") : nil;
+    return attestation;
+}
+
+static void idroid_AKController_attestationCompletion(id self, SEL selector, id request_data,
+                                                      idroid_object_completion_t completion) {
+    (void)self; (void)selector; (void)request_data;
+    id attestation = idroid_make_attestation_data();
+    if (completion != nil) completion(attestation, attestation == nil ? idroid_protocol_error(@"BAA attestation unavailable") : nil);
+}
+
+static void idroid_AKController_attestationForRequestCompletion(id self, SEL selector, id request,
+                                                                idroid_object_completion_t completion) {
+    (void)self; (void)selector; (void)request;
+    id attestation = idroid_make_legacy_attestation_data();
+    if (completion != nil) completion(attestation, attestation == nil ? idroid_protocol_error(@"Attestation unavailable") : nil);
+}
+
 static void idroid_dict_set_header_ci(NSMutableDictionary *dict, NSString *field, NSString *value) {
     if (dict == nil || field.length == 0 || value.length == 0) return;
     NSArray *keys = [dict allKeys];
@@ -749,6 +852,76 @@ static id idroid_AIASSession_request(id self, SEL selector) {
     return result;
 }
 
+static NSDictionary *idroid_align_headers_unconditional(NSDictionary *headers) {
+    idroid_anisette_t values;
+    if (!idroid_get_anisette_values(&values, YES)) return headers;
+    NSMutableDictionary *result = [headers isKindOfClass:[NSDictionary class]]
+        ? [headers mutableCopy] : [[NSMutableDictionary alloc] init];
+    idroid_apply_anisette_to_dict(result, &values);
+    return result;
+}
+
+static void idroid_AKAppleIDSession_headersForRequestCompletion(id self, SEL selector, id request,
+                                                                idroid_headers_completion_t completion) {
+    typedef void (*fn)(id, SEL, id, idroid_headers_completion_t);
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp == NULL) {
+        if (completion != nil) completion(nil, idroid_protocol_error(@"Session unavailable"));
+        return;
+    }
+    BOOL is_apple = idroid_is_apple_request_object(request);
+    NSURL *url = (is_apple && [request respondsToSelector:@selector(URL)]) ? [request URL] : nil;
+    idroid_headers_completion_t wrapped = ^(NSDictionary *headers, NSError *error) {
+        NSDictionary *aligned = (is_apple && url != nil && error == nil)
+            ? idroid_align_header_dictionary(url, headers) : headers;
+        if (completion != nil) completion(aligned, error);
+    };
+    ((fn)imp)(self, selector, request, wrapped);
+}
+
+static void idroid_AKAppleIDSession_headersCompletion(id self, SEL selector,
+                                                      idroid_headers_completion_t completion) {
+    typedef void (*fn)(id, SEL, idroid_headers_completion_t);
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp == NULL) {
+        if (completion != nil) completion(nil, idroid_protocol_error(@"Session unavailable"));
+        return;
+    }
+    idroid_headers_completion_t wrapped = ^(NSDictionary *headers, NSError *error) {
+        NSDictionary *aligned = error == nil ? idroid_align_headers_unconditional(headers) : headers;
+        if (completion != nil) completion(aligned, error);
+    };
+    ((fn)imp)(self, selector, wrapped);
+}
+
+static void idroid_AKAppleIDSession_generateForTaskCompletion(id self, SEL selector, id task,
+                                                              idroid_headers_completion_t completion) {
+    typedef void (*fn)(id, SEL, id, idroid_headers_completion_t);
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp == NULL) {
+        if (completion != nil) completion(nil, idroid_protocol_error(@"Session unavailable"));
+        return;
+    }
+    id request = nil;
+    if ([task respondsToSelector:@selector(currentRequest)]) request = [task currentRequest];
+    if (request == nil && [task respondsToSelector:@selector(originalRequest)]) request = [task originalRequest];
+    BOOL is_apple = idroid_is_apple_request_object(request);
+    NSURL *url = (is_apple && [request respondsToSelector:@selector(URL)]) ? [request URL] : nil;
+    idroid_headers_completion_t wrapped = ^(NSDictionary *headers, NSError *error) {
+        NSDictionary *aligned = (is_apple && url != nil && error == nil)
+            ? idroid_align_header_dictionary(url, headers) : headers;
+        if (completion != nil) completion(aligned, error);
+    };
+    ((fn)imp)(self, selector, task, wrapped);
+}
+
+static void idroid_AKResourceLoadDelegate_signRequest(id self, SEL selector, id request) {
+    typedef void (*fn)(id, SEL, id);
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp != NULL) ((fn)imp)(self, selector, request);
+    idroid_align_headers_only(request);
+}
+
 static id idroid_AIASSession_requestWithURL(id self, SEL selector, id url, id data,
                                             id client_info, id proxied_client_info,
                                             id companion_client_info, id team_id,
@@ -756,10 +929,22 @@ static id idroid_AIASSession_requestWithURL(id self, SEL selector, id url, id da
     typedef id (*fn)(id, SEL, id, id, id, id, id, id, id, id);
     IMP imp = idroid_original_imp(self, selector);
     id effective_headers = idroid_align_header_dictionary(url, additional_headers);
-    id result = imp == NULL ? nil : ((fn)imp)(self, selector, url, data, client_info,
+    id effective_client_info = client_info;
+    idroid_anisette_t values;
+    NSURL *request_url = (url != nil && [url respondsToSelector:@selector(host)]) ? url : nil;
+    NSString *host = [[request_url host] lowercaseString];
+    if (host.length > 0 && idroid_auth_is_apple_auth_host(host.UTF8String) &&
+        idroid_get_anisette_values(&values, YES) && values.x_mme_client_info[0] != '\0') {
+        effective_client_info = idroid_string_from_c(values.x_mme_client_info);
+    }
+    id result = imp == NULL ? nil : ((fn)imp)(self, selector, url, data, effective_client_info,
                                                proxied_client_info, companion_client_info,
                                                team_id, client_id, effective_headers);
     idroid_align_headers_only(result);
+    if (result != nil && [result respondsToSelector:sel_registerName("URLRequest")]) {
+        id url_req = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("URLRequest"));
+        idroid_align_headers_only(url_req);
+    }
     return result;
 }
 
@@ -1094,6 +1279,8 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AKStrongDeviceIdentitySigner", "_shouldExcludeBAAForProcessName:requestHostName:completion:", (IMP)idroid_AKStrongDeviceIdentitySigner_shouldExcludeBAA, NO},
     {"AKNativeAnisetteService", "_isProcessExemptedFromVMBAA", (IMP)idroid_AKNativeAnisetteService_isProcessExempted, NO},
     {"AKBAAAttestationData", "allHeaders", (IMP)idroid_AKBAAAttestationData_allHeaders, NO},
+    {"AKBAAAttestationData", "anisetteHeaders", (IMP)idroid_AKBAAAttestationData_anisetteHeaders, NO},
+    {"AKBAAAttestationData", "baaAttestationHeaders", (IMP)idroid_AKBAAAttestationData_baaAttestationHeaders, NO},
     {"AKBAAAttestationData", "encodeWithCoder:", (IMP)idroid_AKBAAAttestationData_encodeWithCoder, NO},
     {"AKBAAAttestationData", "updateFromAnisetteData:", (IMP)idroid_AKBAAAttestationData_updateFromAnisetteData, NO},
 
@@ -1106,6 +1293,8 @@ static const idroid_hook_spec_t kHooks[] = {
 
     {"AKAnisetteProvisioningService", "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:", (IMP)idroid_AKProvision_fetchContext, NO},
     {"AKAnisetteProvisioningService", "fetchAnisetteDataAndProvisionIfNecessary:device:completion:", (IMP)idroid_AKProvision_fetchDevice, NO},
+    {"AKAnisetteProvisioningService", "_fetchAnisetteDataAndProvisionIfNecessary:device:completion:", (IMP)idroid_AKProvision_fetchDevice, NO},
+    {"AKAnisetteProvisioningService", "anisetteDataForDevice:provisionIfNecessary:", (IMP)idroid_AKProvision_anisetteSync, NO},
     {"AKAnisetteProvisioningService", "provisionAnisetteForContext:withCompletion:", (IMP)idroid_AKProvision_provisionContext, NO},
     {"AKAnisetteProvisioningService", "provisionAnisetteForDevice:completion:", (IMP)idroid_AKProvision_provisionDevice, NO},
     {"AKAnisetteProvisioningService", "syncAnisetteForContext:withSIMData:completion:", (IMP)idroid_AKProvision_syncContext, NO},
@@ -1117,6 +1306,7 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AKAnisetteProvisioningService", "legacyAnisetteDataForDSID:device:completion:", (IMP)idroid_AKProvision_legacy, NO},
     {"AKAnisetteProvisioningService", "legacyAnisetteDataForContext:DSID:withCompletion:", (IMP)idroid_AKProvision_legacyContext, NO},
     {"AKAnisetteProvisioningService", "attestationDataForRequestData:completion:", (IMP)idroid_AKNative_attestation, NO},
+    {"AKAnisetteProvisioningService", "_attestationDataForRequestData:completion:", (IMP)idroid_AKNative_attestation, NO},
     {"AKAnisetteProvisioningService", "attestationDataForDevice:withRequest:completion:", (IMP)idroid_AKProvision_attestationDevice, NO},
 
     {"AKAnisetteProvisioningController", "anisetteDataWithError:", (IMP)idroid_AKController_anisetteError, NO},
@@ -1134,6 +1324,11 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AKAnisetteProvisioningController", "setTimeAdjustmentWithServerTime:completion:", (IMP)idroid_AKController_time, NO},
     {"AKAnisetteProvisioningController", "refreshBAADeviceTokenWithCompletion:", (IMP)idroid_AKProvision_refresh, NO},
     {"AKAnisetteProvisioningController", "legacyAnisetteDataForDSID:withCompletion:", (IMP)idroid_AKController_legacy, NO},
+    {"AKAnisetteProvisioningController", "attestationDataForRequestData:error:", (IMP)idroid_AKController_attestationError, NO},
+    {"AKAnisetteProvisioningController", "_attestationDataForRequestData:error:", (IMP)idroid_AKController_attestationError, NO},
+    {"AKAnisetteProvisioningController", "attestationDataForRequestData:completion:", (IMP)idroid_AKController_attestationCompletion, NO},
+    {"AKAnisetteProvisioningController", "_attestationDataForRequestData:completion:", (IMP)idroid_AKController_attestationCompletion, NO},
+    {"AKAnisetteProvisioningController", "attestationDataForRequest:completion:", (IMP)idroid_AKController_attestationForRequestCompletion, NO},
 
     {"AAAbsintheSigner", "signatureForData:completion:", (IMP)idroid_AAAbsintheSigner_signature, NO},
     {"AAURLSessionContext", "_additionalAbsintheHeadersForData:withFlowID:completion:", (IMP)idroid_AAURLSessionContext_headers, NO},
@@ -1183,6 +1378,14 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AKAppleIDSession", "_genericAppleIDHeadersDictionaryForRequest:", (IMP)idroid_AKAppleIDSession_headersForRequest, NO},
     {"AKAppleIDSession", "_generateAppleIDHeadersForRequest:error:", (IMP)idroid_AKAppleIDSession_generateHeadersError, NO},
     {"AKAppleIDSession", "appleIDHeadersForRequest:", (IMP)idroid_AKAppleIDSession_headersForRequest, NO},
+    {"AKAppleIDSession", "appleIDHeadersForRequest:completion:", (IMP)idroid_AKAppleIDSession_headersForRequestCompletion, NO},
+    {"AKAppleIDSession", "appleIDHeadersWithCompletion:", (IMP)idroid_AKAppleIDSession_headersCompletion, NO},
+    {"AKAppleIDSession", "appleIDHeadersUsingAnisetteWithCompletion:", (IMP)idroid_AKAppleIDSession_headersCompletion, NO},
+    {"AKAppleIDSession", "_generateAppleIDHeadersForSessionTask:withCompletion:", (IMP)idroid_AKAppleIDSession_generateForTaskCompletion, NO},
+    {"AKAppleIDServerResourceLoadDelegate", "signRequest:", (IMP)idroid_AKResourceLoadDelegate_signRequest, NO},
+    {"AKAppleIDServerResourceLoadDelegate", "signRequestWithBasicHeaders:", (IMP)idroid_AKResourceLoadDelegate_signRequest, NO},
+    {"AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:", (IMP)idroid_AKResourceLoadDelegate_signRequest, NO},
+    {"AIASRequest", "URLRequest", (IMP)idroid_AIASSession_request, NO},
     {"AIASSession", "URLRequest", (IMP)idroid_AIASSession_request, NO},
     {"AIASSession", "request", (IMP)idroid_AIASSession_request, NO},
     {"AIASSession", "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
