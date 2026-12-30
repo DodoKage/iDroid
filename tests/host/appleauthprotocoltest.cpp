@@ -407,11 +407,10 @@ void test_ports_backoff_roles() {
 }
 
 void test_log() {
-#ifdef __ANDROID__
-    char path[] = "/data/local/tmp/idroid-apple-auth-test-XXXXXX";
-#else
-    char path[] = "/tmp/idroid-apple-auth-test-XXXXXX";
-#endif
+    const char *tmp = std::getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+    std::string name = std::string(tmp) + "/idroid-apple-auth-test-XXXXXX";
+    char *path = name.data();
     int fd = mkstemp(path);
     if (fd < 0) {
         check("Create log for rotation test", false);

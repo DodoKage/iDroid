@@ -1098,7 +1098,9 @@ int idroid_auth_build_absinthe_json(const uint8_t *payload, size_t payload_len,
     size_t cursor = 0;
     char *result;
     int status;
-    if (session_info == NULL || output == NULL || output_len == NULL ||
+    if (session_info == NULL || !*session_info)
+        return idroid_auth_build_json_request("data", payload, payload_len, output, output_len);
+    if (output == NULL || output_len == NULL ||
         (payload_len != 0 && payload == NULL)) return -EINVAL;
     status = idroid_base64_encode(payload, payload_len, &encoded, &encoded_length);
     if (status < 0) return status;

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../appleauth.hpp"
+#include "auth_protocol.h"
+
+#include <cstdlib>
 
 #include <algorithm>
 #include <cassert>
@@ -94,8 +97,10 @@ void test_routes_and_reprovision() {
     Daemon daemon(config);
     auto response = daemon.route({"GET", "/health", {}, {}}, false);
     assert(response.status == 200 && response.body.find("\"schema\"") == std::string::npos);
+    assert(idroid_auth_parse_success(response.body.data(), response.body.size()) == 0);
     response = daemon.route({"GET", "/", {}, {}}, false);
     assert(response.status == 503 && response.body.find("GSA provisioning unavailable") != std::string::npos);
+    assert(idroid_auth_parse_success(response.body.data(), response.body.size()) < 0);
     assert(transport->requests.size() == 1);
     assert(transport->requests.front().method == "GET");
     assert(transport->requests.front().url.find("gsa.apple.com/grandslam/GsService2/lookup") != std::string::npos);
@@ -118,12 +123,20 @@ void test_routes_and_reprovision() {
     response = daemon.route({"POST", "/absinthe-sign", {}, {'x'}}, true);
     assert(response.status == 200 && response.body ==
            R"({"ok":true,"signature":"eA==","session_info":"c2Vzcw=="})");
+    char* payload = nullptr;
+    size_t length = 0;
+    const uint8_t input[] = {0, 1, 255};
+    assert(idroid_auth_build_absinthe_json(input, sizeof(input), nullptr, &payload, &length) == 0);
+    assert(std::string_view(payload, length) == R"({"data":"AAH/"})");
+    const std::vector<std::uint8_t> request(payload, payload + length);
+    std::free(payload);
     response = daemon.route({"POST", "/absinthe-sign", {{"content-type", "application/json"}},
-                            std::vector<std::uint8_t>{'{', '"', 'd', 'a', 't', 'a', '"', ':', '"',
-                                                       'e', 'A', '=', '=', '"', '}'}}
-                            , true);
-    assert(response.status == 200 && response.body ==
-           R"({"ok":true,"signature":"eA==","session_info":"c2Vzcw=="})");
+                             request}, true);
+    idroid_nac_response_t result{};
+    assert(response.status == 200);
+    assert(idroid_auth_parse_nac_json(response.body.data(), response.body.size(), &result) == 0);
+    assert(std::string_view(result.signature) == "AAH/");
+    assert(std::string_view(result.session_info) == "c2Vzcw==");
     for (const auto& path : {"/health", "/", "/reprovision"}) {
         assert(daemon.route({"PUT", path, {}, {}}, false).status == 405);
     }

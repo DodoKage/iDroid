@@ -249,9 +249,9 @@ int main() {
       kAuthDylib, &copied);
   check("SystemHook list merge succeeds", error == 0 && copied != nullptr);
   if (copied) {
-    check("SystemHook list keeps existing entries",
-          has_env(copied, 2,
-                  "DYLD_INSERT_LIBRARIES=/usr/lib/SystemHook-idroid.dylib:/usr/libexec/idroid-airdrop.dylib:/usr/local/lib/custom.dylib"));
+    check("SystemHook merge produces one list and retains the other variable",
+          count_prefix(copied, 2, "DYLD_INSERT_LIBRARIES=") == 1 &&
+              has_env(copied, 2, "UNRELATED=value") && copied[2] == nullptr);
     check("SystemHook list gains Apple Account helper",
           has_env(copied, 2,
                   "DYLD_INSERT_LIBRARIES=/usr/lib/SystemHook-idroid.dylib:/usr/libexec/idroid-airdrop.dylib:/usr/local/lib/custom.dylib:/usr/libexec/idroid-apple-auth.dylib"));
@@ -262,11 +262,10 @@ int main() {
   error = merged_environment(
       "DYLD_INSERT_LIBRARIES=/usr/lib/SystemHook-idroid.dylib:/usr/libexec/idroid-apple-auth.dylib",
       kAuthDylib, &copied);
-  check("duplicate Apple Account helper is omitted", error == 0 && copied != nullptr &&
-                                                         count_prefix(copied, 2,
-                                                                      "DYLD_INSERT_LIBRARIES=") == 1 &&
-                                                         std::string_view(copied[0]).find(
-                                                             ":/usr/libexec/idroid-apple-auth.dylib:") == std::string_view::npos);
+  check("duplicate Apple Account helper is omitted",
+        error == 0 && copied && count_prefix(copied, 2, "DYLD_INSERT_LIBRARIES=") == 1 &&
+            has_env(copied, 2,
+                    "DYLD_INSERT_LIBRARIES=/usr/lib/SystemHook-idroid.dylib:/usr/libexec/idroid-apple-auth.dylib"));
   if (copied) free_copy(copied);
 
   copied = nullptr;

@@ -31,7 +31,9 @@ target_compile_options(idroid-appleauth PRIVATE -Wall -Wextra -Wpedantic)
 
 if(IDROID_APPLEAUTH_BUILD_TESTS)
     enable_testing()
-    add_executable(idroid-appleauth-tests tests/appleauth_tests.cpp)
+    add_executable(idroid-appleauth-tests tests/appleauth_tests.cpp
+                   ../../guest/appleauth/auth_protocol.c)
+    target_include_directories(idroid-appleauth-tests PRIVATE ../../guest/appleauth)
     target_link_libraries(idroid-appleauth-tests PRIVATE idroid-appleauth-core)
     target_compile_options(idroid-appleauth-tests PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic)
     add_test(NAME idroid-appleauth-tests COMMAND idroid-appleauth-tests)

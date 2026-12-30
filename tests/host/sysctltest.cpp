@@ -24,9 +24,12 @@
 
 // Isolate the process lookup while retaining the real reply and copyin/copyout.
 namespace idroid::proc {
-// kern.idroid.packages and kern.idroid.tweaks read these (bsd_sysctl.cpp).
+// kern.idroid.* reads these settings (bsd_sysctl.cpp).
 bool g_packages_enabled = false;
 bool g_tweaks_enabled = false;
+bool g_apple_auth_enabled = true;
+uint16_t g_apple_auth_port = 12345;
+uint16_t g_apple_auth_nac_port = 23456;
 bool safe_mode_active() { return false; }
 static Cred caller{};
 static Info target{};
@@ -379,7 +382,7 @@ static void check_guest_copy() {
   vm::g_guest_hi = old_hi;
 }
 
-static void test_hw_optional_features() {
+static void test_integer_sysctls() {
   using namespace idroid::trap;
   const uint64_t old_hi = idroid::vm::g_guest_hi;
   idroid::vm::g_guest_hi = UINT64_MAX;
@@ -388,6 +391,9 @@ static void test_hw_optional_features() {
     int32_t expected;
   };
   const Case cases[] = {
+      {"kern.idroid.apple_auth", 1},
+      {"kern.idroid.apple_auth_port", 12345},
+      {"kern.idroid.apple_auth_nac_port", 23456},
       {"hw.optional.AdvSIMD", 1},
       {"hw.optional.AdvSIMD_HPFPCvt", hwcap(HWCAP_ASIMDHP)},
       {"hw.optional.arm.FEAT_FP", 1},
@@ -402,9 +408,9 @@ static void test_hw_optional_features() {
   // Exercise an 8-byte int64_t buffer (as .NET's cpufeatures.c passes to sysctlbyname)
   // as well as a 4-byte int32_t buffer, and verify the returned length is 4 bytes.
   for (const auto& tc : cases) {
-    const Entry* e = by_hw_optional_name(tc.name, strlen(tc.name));
+    const Entry* e = by_name(tc.name, strlen(tc.name));
     char what[96];
-    snprintf(what, sizeof what, "%s exists and matches host HWCAP", tc.name);
+    snprintf(what, sizeof what, "%s returns the expected 32-bit integer", tc.name);
     if (!e) {
       check(false, what);
       continue;
@@ -587,7 +593,7 @@ int main() {
   sigaction(SIGSEGV, &sa, nullptr);
   sigaction(SIGBUS, &sa, nullptr);
   test_boot_time();
-  test_hw_optional_features();
+  test_integer_sysctls();
   test_read_only_system_volume();
   test_hw_packages();
   auto make_copy_in = [](GuestMem* m) {
