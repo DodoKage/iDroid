@@ -25,7 +25,8 @@ namespace {
 class TestNacSigner final : public NacSigner {
   public:
     NacResult sign(const std::vector<std::uint8_t>& input) override {
-        return NacResult{input, std::vector<std::uint8_t>{'s', 'e', 's', 's'}};
+        const auto sig = input.empty() ? std::vector<std::uint8_t>{'0'} : input;
+        return NacResult{sig, std::vector<std::uint8_t>{'s', 'e', 's', 's'}};
     }
 };
 
@@ -63,6 +64,9 @@ void test_identity_persistence_and_serial() {
     const auto identity = first.load_or_create();
     assert(identity.schema == 2);
     assert(identity.serial_number == "SERIAL-1");
+    assert(identity.local_user_hash ==
+           base64_encode(std::vector<std::uint8_t>(identity.device_id.begin(),
+                                                   identity.device_id.end())));
     assert(std::filesystem::is_regular_file(root / "identity.json"));
     IdentityStore second(root, "SERIAL-2");
     const auto aligned = second.load_or_create();
@@ -119,12 +123,16 @@ void test_routes_and_reprovision() {
     assert(transport->requests.front().method == "GET");
     assert(transport->requests.front().url.find("gsa.apple.com/grandslam/GsService2/lookup") != std::string::npos);
     assert(transport->requests.front().headers.at("X-Apple-I-TimeZone") == "UTC");
+    assert(transport->requests.front().headers.at("X-Apple-I-MD-LU") ==
+           daemon.identity().local_user_hash);
+    const std::string saved_device_id = daemon.identity().device_id;
     response = daemon.route({"GET", "/v1/store/headers?dsid=1234", {}, {}}, false);
     assert(response.status == 503 && !std::filesystem::exists(root / "md_1234.bin"));
     response = daemon.route({"POST", "/v1/store/kbsync", {}, {}}, false);
     assert(response.status == 200 && response.body.find("kbsync") != std::string::npos);
     response = daemon.route({"POST", "/reprovision", {}, {}}, false);
     assert(response.status == 503 && response.body.find("GSA provisioning unavailable") != std::string::npos);
+    assert(daemon.identity().device_id == saved_device_id);
     for (int i = 0; i < 5; ++i) {
         response = daemon.route({"POST", "/reprovision", {}, {}}, false);
         assert(response.status == 503);
@@ -161,6 +169,10 @@ void test_routes_and_reprovision() {
     assert(response.status == 404);
     response = daemon.route({"", "", {}, {}}, false);
     assert(response.status == 400);
+    const std::string empty_json = R"({"data":""})";
+    response = daemon.route({"POST", "/absinthe-sign", {{"content-type", "application/json"}},
+                             std::vector<std::uint8_t>(empty_json.begin(), empty_json.end())}, true);
+    assert(response.status == 200);
     response = daemon.route({"POST", "/absinthe-sign", {{"content-type", "application/json"}},
                             std::vector<std::uint8_t>{'{', '"', 'd', 'a', 't', 'a', '"', ':', '"',
                                                        '!', '"', '}'}}

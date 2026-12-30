@@ -23,8 +23,9 @@
 #include <atomic>
 #include <algorithm>
 
-#define IDROID_AUTH_ANISETEE_TIMEOUT 1500
-#define IDROID_AUTH_NAC_TIMEOUT 1800
+#define IDROID_AUTH_ANISETEE_TIMEOUT 12000
+#define IDROID_AUTH_NAC_TIMEOUT 20000
+#define IDROID_AUTH_CACHE_TTL_MS 3000
 #define IDROID_AUTH_RENEWAL_INTERVAL 30
 
 typedef id (*idroid_id_noarg_fn)(id, SEL);
@@ -59,6 +60,7 @@ static idroid_auth_backoff_t g_anisette_backoff;
 static idroid_auth_backoff_t g_nac_backoff;
 static BOOL g_protocol_state_initialized;
 static idroid_anisette_t g_latest_anisette;
+static int64_t g_latest_anisette_ms;
 static NSMutableDictionary *g_renewal_times;
 static std::atomic_bool g_registering_images(false);
 static std::atomic_bool g_installing_hooks(false);
@@ -206,17 +208,28 @@ static id idroid_make_anisette_data(const idroid_anisette_t *anisette) {
     return data;
 }
 
-static id idroid_fetch_anisette(void) {
+static BOOL idroid_get_anisette_values(idroid_anisette_t *out, BOOL allow_cache) {
     idroid_http_response_t response;
     idroid_anisette_t anisette;
     int64_t now = idroid_auth_monotonic_milliseconds();
     int result;
-    id data;
+    if (out == NULL) return NO;
     idroid_auth_init_state();
     pthread_mutex_lock(&g_anisette_lock);
-    if (!idroid_auth_backoff_ready(&g_anisette_backoff, now)) {
+    if (allow_cache && g_latest_anisette.x_apple_i_md[0] != '\0' &&
+        g_latest_anisette_ms != 0 && (now - g_latest_anisette_ms) < IDROID_AUTH_CACHE_TTL_MS) {
+        *out = g_latest_anisette;
         pthread_mutex_unlock(&g_anisette_lock);
-        return nil;
+        return YES;
+    }
+    if (!idroid_auth_backoff_ready(&g_anisette_backoff, now)) {
+        if (allow_cache && g_latest_anisette.x_apple_i_md[0] != '\0') {
+            *out = g_latest_anisette;
+            pthread_mutex_unlock(&g_anisette_lock);
+            return YES;
+        }
+        pthread_mutex_unlock(&g_anisette_lock);
+        return NO;
     }
     result = idroid_auth_http_request((uint16_t)idroid_auth_port(), "GET", "/", NULL, 0,
                                       "application/json", IDROID_AUTH_ANISETEE_TIMEOUT,
@@ -227,14 +240,21 @@ static id idroid_fetch_anisette(void) {
         pthread_mutex_unlock(&g_anisette_lock);
         if (result == 0) idroid_http_response_free(&response);
         idroid_auth_log("WARN", "Anisette loopback request failed");
-        return nil;
+        return NO;
     }
     idroid_auth_backoff_success(&g_anisette_backoff);
     g_latest_anisette = anisette;
+    g_latest_anisette_ms = idroid_auth_monotonic_milliseconds();
+    *out = anisette;
     pthread_mutex_unlock(&g_anisette_lock);
-    data = idroid_make_anisette_data(&anisette);
     idroid_http_response_free(&response);
-    return data;
+    return YES;
+}
+
+static id idroid_fetch_anisette(void) {
+    idroid_anisette_t anisette;
+    if (!idroid_get_anisette_values(&anisette, NO)) return nil;
+    return idroid_make_anisette_data(&anisette);
 }
 
 static BOOL idroid_reprovision(void) {
@@ -265,8 +285,11 @@ static BOOL idroid_reprovision(void) {
         return NO;
     }
     BOOL success = response.status >= 200 && response.status < 300 &&
-                   idroid_auth_parse_success(response.body, response.body_len) == 1;
-    if (success) idroid_auth_backoff_success(&g_anisette_backoff);
+                   idroid_auth_parse_success(response.body, response.body_len) == 0;
+    if (success) {
+        idroid_auth_backoff_success(&g_anisette_backoff);
+        g_latest_anisette_ms = 0;
+    }
     else idroid_auth_backoff_failure(&g_anisette_backoff, now);
     pthread_mutex_unlock(&g_anisette_lock);
     idroid_http_response_free(&response);
@@ -372,6 +395,35 @@ static void idroid_MobileActivationDaemon_getActivationState(id self, SEL select
 static BOOL idroid_AKDevice_isStrongDeviceIdentitySupported(id self, SEL selector) {
     (void)self; (void)selector;
     return NO;
+}
+
+static BOOL idroid_AKDevice_isVirtualMachine(id self, SEL selector) {
+    (void)self; (void)selector;
+    return NO;
+}
+
+static id idroid_AKDevice_uniqueDeviceIdentifier(id self, SEL selector) {
+    idroid_anisette_t values;
+    if (idroid_get_anisette_values(&values, YES) && values.x_mme_device_id[0] != '\0') {
+        return idroid_string_from_c(values.x_mme_device_id);
+    }
+    return idroid_call_original_id(self, selector);
+}
+
+static id idroid_AKDevice_serialNumber(id self, SEL selector) {
+    idroid_anisette_t values;
+    if (idroid_get_anisette_values(&values, YES) && values.x_apple_i_srl_no[0] != '\0') {
+        return idroid_string_from_c(values.x_apple_i_srl_no);
+    }
+    return idroid_call_original_id(self, selector);
+}
+
+static id idroid_AKDevice_serverFriendlyDescription(id self, SEL selector) {
+    idroid_anisette_t values;
+    if (idroid_get_anisette_values(&values, YES) && values.x_mme_client_info[0] != '\0') {
+        return idroid_string_from_c(values.x_mme_client_info);
+    }
+    return idroid_call_original_id(self, selector);
 }
 
 static void idroid_AKStrongDeviceIdentitySigner_shouldExcludeBAA(id self, SEL selector,
@@ -605,14 +657,37 @@ static void idroid_AKController_legacy(id self, SEL selector, NSString *dsid,
     idroid_complete_anisette(completion);
 }
 
+static void idroid_dict_set_header_ci(NSMutableDictionary *dict, NSString *field, NSString *value) {
+    if (dict == nil || field.length == 0 || value.length == 0) return;
+    NSArray *keys = [dict allKeys];
+    for (id key in keys) {
+        if ([key isKindOfClass:[NSString class]] &&
+            [(NSString *)key caseInsensitiveCompare:field] == NSOrderedSame &&
+            ![(NSString *)key isEqualToString:field]) {
+            [dict removeObjectForKey:key];
+        }
+    }
+    [dict setObject:value forKey:field];
+}
+
+static void idroid_apply_anisette_to_dict(NSMutableDictionary *result, const idroid_anisette_t *values) {
+    idroid_dict_set_header_ci(result, @"X-Apple-I-MD", idroid_string_from_c(values->x_apple_i_md));
+    idroid_dict_set_header_ci(result, @"X-Apple-I-MD-M", idroid_string_from_c(values->x_apple_i_md_m));
+    idroid_dict_set_header_ci(result, @"X-Apple-I-MD-RINFO", idroid_string_from_c(values->x_apple_i_md_rinfo));
+    idroid_dict_set_header_ci(result, @"X-Apple-I-MD-LU", idroid_string_from_c(values->x_apple_i_md_lu));
+    idroid_dict_set_header_ci(result, @"X-MMe-Client-Info", idroid_string_from_c(values->x_mme_client_info));
+    idroid_dict_set_header_ci(result, @"X-Mme-Device-Id", idroid_string_from_c(values->x_mme_device_id));
+    idroid_dict_set_header_ci(result, @"X-Apple-I-SRL-NO", idroid_string_from_c(values->x_apple_i_srl_no));
+    idroid_dict_set_header_ci(result, @"X-Apple-I-Client-Time", idroid_string_from_c(values->x_apple_i_client_time));
+    idroid_dict_set_header_ci(result, @"X-Apple-I-TimeZone", idroid_string_from_c(values->x_apple_i_timezone));
+    idroid_dict_set_header_ci(result, @"X-Apple-Locale", idroid_string_from_c(values->x_apple_locale));
+}
+
 static void idroid_align_headers_only(id request) {
     idroid_anisette_t values;
     if (!idroid_is_apple_request_object(request) ||
         ![request respondsToSelector:@selector(setValue:forHTTPHeaderField:)]) return;
-    if (idroid_fetch_anisette() == nil) return;
-    pthread_mutex_lock(&g_anisette_lock);
-    values = g_latest_anisette;
-    pthread_mutex_unlock(&g_anisette_lock);
+    if (!idroid_get_anisette_values(&values, YES)) return;
     idroid_set_request_header_if_present(request, @"X-Apple-I-MD",
                                          idroid_string_from_c(values.x_apple_i_md));
     idroid_set_request_header_if_present(request, @"X-Apple-I-MD-M",
@@ -627,6 +702,12 @@ static void idroid_align_headers_only(id request) {
                                          idroid_string_from_c(values.x_mme_device_id));
     idroid_set_request_header_if_present(request, @"X-Apple-I-SRL-NO",
                                          idroid_string_from_c(values.x_apple_i_srl_no));
+    idroid_set_request_header_if_present(request, @"X-Apple-I-Client-Time",
+                                         idroid_string_from_c(values.x_apple_i_client_time));
+    idroid_set_request_header_if_present(request, @"X-Apple-I-TimeZone",
+                                         idroid_string_from_c(values.x_apple_i_timezone));
+    idroid_set_request_header_if_present(request, @"X-Apple-Locale",
+                                         idroid_string_from_c(values.x_apple_locale));
 }
 
 static id idroid_align_header_dictionary(id url, id headers) {
@@ -637,27 +718,29 @@ static id idroid_align_header_dictionary(id url, id headers) {
     if (url != nil && [url respondsToSelector:@selector(host)]) request_url = url;
     host = [[request_url host] lowercaseString];
     if (host.length == 0 || !idroid_auth_is_apple_auth_host(host.UTF8String) ||
-        idroid_fetch_anisette() == nil) return headers;
-    pthread_mutex_lock(&g_anisette_lock);
-    values = g_latest_anisette;
-    pthread_mutex_unlock(&g_anisette_lock);
+        !idroid_get_anisette_values(&values, YES)) return headers;
     result = [headers isKindOfClass:[NSDictionary class]]
         ? [headers mutableCopy] : [[NSMutableDictionary alloc] init];
-    NSString *value = idroid_string_from_c(values.x_apple_i_md);
-    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-MD"];
-    value = idroid_string_from_c(values.x_apple_i_md_m);
-    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-MD-M"];
-    value = idroid_string_from_c(values.x_apple_i_md_rinfo);
-    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-MD-RINFO"];
-    value = idroid_string_from_c(values.x_apple_i_md_lu);
-    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-MD-LU"];
-    value = idroid_string_from_c(values.x_mme_client_info);
-    if (value.length != 0) [result setObject:value forKey:@"X-MMe-Client-Info"];
-    value = idroid_string_from_c(values.x_mme_device_id);
-    if (value.length != 0) [result setObject:value forKey:@"X-Mme-Device-Id"];
-    value = idroid_string_from_c(values.x_apple_i_srl_no);
-    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-SRL-NO"];
+    idroid_apply_anisette_to_dict(result, &values);
     return result;
+}
+
+static id idroid_AKAppleIDSession_headersForRequest(id self, SEL selector, id request) {
+    typedef id (*fn)(id, SEL, id);
+    IMP imp = idroid_original_imp(self, selector);
+    id orig = imp == NULL ? nil : ((fn)imp)(self, selector, request);
+    if (!idroid_is_apple_request_object(request)) return orig;
+    NSURL *url = [request respondsToSelector:@selector(URL)] ? [request URL] : nil;
+    return idroid_align_header_dictionary(url, orig);
+}
+
+static id idroid_AKAppleIDSession_generateHeadersError(id self, SEL selector, id request, NSError **error) {
+    typedef id (*fn)(id, SEL, id, NSError **);
+    IMP imp = idroid_original_imp(self, selector);
+    id orig = imp == NULL ? nil : ((fn)imp)(self, selector, request, error);
+    if (!idroid_is_apple_request_object(request)) return orig;
+    NSURL *url = [request respondsToSelector:@selector(URL)] ? [request URL] : nil;
+    return idroid_align_header_dictionary(url, orig);
 }
 
 static id idroid_AIASSession_request(id self, SEL selector) {
@@ -1003,6 +1086,11 @@ static const idroid_hook_spec_t kHooks[] = {
     {"DeviceType", "should_hactivate", (IMP)idroid_DeviceType_should_hactivate, NO},
     {"MobileActivationDaemon", "getActivationStateWithCompletionBlock:", (IMP)idroid_MobileActivationDaemon_getActivationState, NO},
     {"AKDevice", "isStrongDeviceIdentitySupported", (IMP)idroid_AKDevice_isStrongDeviceIdentitySupported, NO},
+    {"AKDevice", "isVirtualMachine", (IMP)idroid_AKDevice_isVirtualMachine, NO},
+    {"AKDevice", "uniqueDeviceIdentifier", (IMP)idroid_AKDevice_uniqueDeviceIdentifier, NO},
+    {"AKDevice", "provisioningDeviceIdentifier", (IMP)idroid_AKDevice_uniqueDeviceIdentifier, NO},
+    {"AKDevice", "serialNumber", (IMP)idroid_AKDevice_serialNumber, NO},
+    {"AKDevice", "serverFriendlyDescription", (IMP)idroid_AKDevice_serverFriendlyDescription, NO},
     {"AKStrongDeviceIdentitySigner", "_shouldExcludeBAAForProcessName:requestHostName:completion:", (IMP)idroid_AKStrongDeviceIdentitySigner_shouldExcludeBAA, NO},
     {"AKNativeAnisetteService", "_isProcessExemptedFromVMBAA", (IMP)idroid_AKNativeAnisetteService_isProcessExempted, NO},
     {"AKBAAAttestationData", "allHeaders", (IMP)idroid_AKBAAAttestationData_allHeaders, NO},
@@ -1084,8 +1172,17 @@ static const idroid_hook_spec_t kHooks[] = {
     {"NSMutableURLRequest", "ak_addClientInfoHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
     {"NSMutableURLRequest", "ak_addDeviceUDIDHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
     {"NSMutableURLRequest", "ak_addProvisioningUDIDHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addDeviceSerialNumberHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
     {"NSMutableURLRequest", "ak_addSerialNumberHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addLocalUserUUIDHashHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addClientTimeHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addTimeZoneHeaders", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addLocaleHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
     {"NSMutableURLRequest", "aa_addDeviceIDHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "aa_addClientInfoHeaders", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"AKAppleIDSession", "_genericAppleIDHeadersDictionaryForRequest:", (IMP)idroid_AKAppleIDSession_headersForRequest, NO},
+    {"AKAppleIDSession", "_generateAppleIDHeadersForRequest:error:", (IMP)idroid_AKAppleIDSession_generateHeadersError, NO},
+    {"AKAppleIDSession", "appleIDHeadersForRequest:", (IMP)idroid_AKAppleIDSession_headersForRequest, NO},
     {"AIASSession", "URLRequest", (IMP)idroid_AIASSession_request, NO},
     {"AIASSession", "request", (IMP)idroid_AIASSession_request, NO},
     {"AIASSession", "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",

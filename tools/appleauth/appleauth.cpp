@@ -956,12 +956,12 @@ void IdentityStore::write_private(const std::filesystem::path& path,
 }
 
 Identity IdentityStore::make_identity() const {
-    const auto local = random_bytes(20);
     const auto hardware = random_bytes(20);
     Identity result;
     result.schema = 2;
     result.device_id = uuid();
-    result.local_user_hash = base64_encode(local);
+    result.local_user_hash = base64_encode(
+        std::vector<std::uint8_t>(result.device_id.begin(), result.device_id.end()));
     result.hardware_hash = hex(hardware);
     result.routing_info = "0";
     result.serial_number = requested_serial_;
@@ -1030,10 +1030,19 @@ Identity IdentityStore::load_or_create() {
     if (error) throw std::runtime_error("cannot create state directory");
     if (safe_regular_file(directory_ / "identity.json")) {
         identity_ = read_identity();
+        bool changed = false;
+        const std::string expected_lu = base64_encode(
+            std::vector<std::uint8_t>(identity_.device_id.begin(), identity_.device_id.end()));
+        if (identity_.local_user_hash != expected_lu) {
+            identity_.local_user_hash = expected_lu;
+            remove_private_file(directory_ / "gsa_profile.bin");
+            changed = true;
+        }
         if (!requested_serial_.empty() && identity_.serial_number != requested_serial_) {
             identity_.serial_number = requested_serial_;
-            save_identity();
+            changed = true;
         }
+        if (changed) save_identity();
     } else {
         identity_ = make_identity();
         save_identity();
@@ -1099,6 +1108,11 @@ void IdentityStore::regenerate() {
     }
 }
 
+void IdentityStore::clear_gsa_profile() {
+    std::lock_guard lock(mutex_);
+    remove_private_file(directory_ / "gsa_profile.bin");
+}
+
 void IdentityStore::reset() {
     std::lock_guard lock(mutex_);
     std::error_code error;
@@ -1156,21 +1170,26 @@ void Daemon::provision_gsa() {
     if (now < 0 || static_cast<std::uint64_t>(now) > UINT32_MAX) {
         throw std::runtime_error("device clock is outside ADI range");
     }
-    const std::map<std::string, std::string> headers = {
-        {"X-MMe-Client-Info",
-         "<MacBookPro13,3> <Mac OS X;26.6;25F84> "
-         "<com.apple.AuthKit/1 (com.apple.akd/1.0)>"},
-        {"User-Agent", "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"},
+    std::map<std::string, std::string> headers = {
+        {"User-Agent", "akd/1.0"},
+        {"Content-Type", "application/x-www-form-urlencoded"},
         {"X-Mme-Device-Id", current.device_id},
+        {"X-Apple-I-MD-LU", current.local_user_hash},
+        {"X-MMe-Client-Info",
+         "<MacBookPro18,3> <macOS;13.1;22C65> "
+         "<com.apple.AuthKit/1 (com.apple.akd/1.0)>"},
+        {"X-Apple-Client-App-Name", "akd"},
         {"X-Apple-I-Client-Time", utc_time(now)},
         {"X-Apple-I-TimeZone", "UTC"},
         {"X-Apple-Locale", "en_US"}};
+    if (!current.serial_number.empty()) {
+        headers["X-Apple-I-SRL-NO"] = current.serial_number;
+    }
     auto request = [&](std::string method, std::string url, std::string body = {}) {
         TransportRequest value;
         value.method = std::move(method);
         value.url = std::move(url);
         value.headers = headers;
-        value.headers["Content-Type"] = "text/x-xml-plist";
         if (!body.empty()) value.body.assign(body.begin(), body.end());
         return config_.transport->request(value);
     };
@@ -1374,7 +1393,7 @@ HttpResponse Daemon::reprovision_response() {
         }
         attempt = ++reprovision_calls_;
         if (attempt == 1) {
-            store_.regenerate();
+            store_.clear_gsa_profile();
             fresh = true;
         } else {
             delay = config_.backoff.delays[attempt - 2];
@@ -1400,8 +1419,9 @@ std::vector<std::uint8_t> Daemon::absinthe_input(
         const std::string text(body.begin(), body.end());
         const auto data = json_string_field(text, "data");
         if (!data) throw std::invalid_argument("missing data");
+        if (data->empty()) return {};
         const auto decoded = base64_decode(*data);
-        if (!decoded || decoded->empty()) throw std::invalid_argument("invalid base64 data");
+        if (!decoded) throw std::invalid_argument("invalid base64 data");
         return *decoded;
     }
     return body;

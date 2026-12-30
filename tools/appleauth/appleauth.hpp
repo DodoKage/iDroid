@@ -110,6 +110,7 @@ class IdentityStore {
     const Identity& identity() const noexcept;
     void set_routing_info(std::string value);
     void regenerate();
+    void clear_gsa_profile();
     void save_identity();
     void save_gsa_profile(const std::vector<std::uint8_t>& bytes);
     bool gsa_profile_valid() const;
