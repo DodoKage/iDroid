@@ -355,6 +355,8 @@ void test_nac_payload_and_hosts() {
 
     check("Apple auth host gating", idroid_auth_is_apple_auth_host("gsa.apple.com") &&
           idroid_auth_is_apple_auth_host("setup.icloud.com") &&
+          idroid_auth_is_apple_auth_host("setup.icloud.com.cn") &&
+          idroid_auth_is_apple_auth_host("icloud.com.cn") &&
           idroid_auth_is_apple_auth_host("IDMS.APPLE.COM") &&
           idroid_auth_is_apple_auth_host("store.apple.com") &&
           !idroid_auth_is_apple_auth_host("example.com") &&

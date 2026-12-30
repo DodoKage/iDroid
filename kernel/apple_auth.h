@@ -32,7 +32,8 @@ inline bool should_inject(const char* gpath) {
       "PurpleBuddy",   "cloudd",            "apsd",            "ind",
       "identityservicesd", "familycircled", "AppStore",        "appstored",
       "amsaccountsd",  "itunesstored",      "amsengagementd",  "storekitd",
-      "jetpackassetd", "AuthenticationServicesAgent",
+      "jetpackassetd", "AuthenticationServicesAgent", "AuthKitUIService",
+      "AuthenticationServicesUI", "AuthorizationPromptService",
   };
   for (const char* name : kAllow)
     if (!strcmp(base, name)) return true;

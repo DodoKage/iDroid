@@ -1192,7 +1192,8 @@ int idroid_auth_is_auth_proc(const char *process_name) {
     static const char *const auth[] = {
         "akd", "adid", "accountsd", "appleaccountd", "cdpd", "mobileactivationd",
         "Preferences", "Setup", "PurpleBuddy", "cloudd", "apsd", "ind",
-        "identityservicesd", "familycircled", "AuthenticationServicesAgent"
+        "identityservicesd", "familycircled", "AuthenticationServicesAgent",
+        "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService"
     };
     if (idroid_auth_is_denied_proc(process_name)) return 0;
     return process_name_matches(process_name, auth, sizeof(auth) / sizeof(auth[0]));
@@ -1227,11 +1228,14 @@ int idroid_auth_is_apple_auth_host(const char *host) {
     normalized[length] = '\0';
     if (strcmp(normalized, "gsa.apple.com") == 0 ||
         strcmp(normalized, "apple.com") == 0 ||
-        strcmp(normalized, "icloud.com") == 0) return 1;
+        strcmp(normalized, "icloud.com") == 0 ||
+        strcmp(normalized, "icloud.com.cn") == 0) return 1;
     if (length > strlen(".apple.com") &&
         strcmp(normalized + length - strlen(".apple.com"), ".apple.com") == 0) return 1;
     if (length > strlen(".icloud.com") &&
         strcmp(normalized + length - strlen(".icloud.com"), ".icloud.com") == 0) return 1;
+    if (length > strlen(".icloud.com.cn") &&
+        strcmp(normalized + length - strlen(".icloud.com.cn"), ".icloud.com.cn") == 0) return 1;
     return 0;
 }
 

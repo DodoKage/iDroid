@@ -441,7 +441,8 @@ class MbedTlsTransport final : public HttpTransport {
         const auto target = parse_url(request.url);
         const bool is_apple_pki_host =
             target && (target->host == "gsa.apple.com" || target->host == "setup.icloud.com" ||
-                       target->host.ends_with(".apple.com") || target->host.ends_with(".icloud.com"));
+                       target->host.ends_with(".apple.com") || target->host.ends_with(".icloud.com") ||
+                       target->host.ends_with(".icloud.com.cn"));
         if (use_system_roots_ && is_apple_pki_host && target->host != "www.apple.com") {
             // GSA uses the Apple Inc. Root published at www.apple.com/certificateauthority/.
             // Some Linux and Android stores only have the public Web PKI roots.
@@ -464,7 +465,8 @@ class MbedTlsTransport final : public HttpTransport {
         const auto parsed = parse_url(request.url);
         if (!parsed || parsed->scheme != "https") throw std::runtime_error("Apple URL is not HTTPS");
         if (parsed->host != "gsa.apple.com" && !parsed->host.ends_with(".apple.com") &&
-            !parsed->host.ends_with(".icloud.com") && !parsed->host.ends_with(".cdn-apple.com")) {
+            !parsed->host.ends_with(".icloud.com") && !parsed->host.ends_with(".icloud.com.cn") &&
+            !parsed->host.ends_with(".cdn-apple.com")) {
             throw std::runtime_error("Apple URL host rejected");
         }
         mbedtls_net_context net;
@@ -496,7 +498,8 @@ class MbedTlsTransport final : public HttpTransport {
             if (ca_result < 0 || certificate.raw.p == nullptr)
                 throw std::runtime_error("no usable TLS trust roots");
             if ((parsed->host == "gsa.apple.com" || parsed->host == "setup.icloud.com" ||
-                 parsed->host.ends_with(".apple.com") || parsed->host.ends_with(".icloud.com")) &&
+                 parsed->host.ends_with(".apple.com") || parsed->host.ends_with(".icloud.com") ||
+                 parsed->host.ends_with(".icloud.com.cn")) &&
                 !apple_root_.empty() &&
                 mbedtls_x509_crt_parse_der(&certificate, apple_root_.data(), apple_root_.size()) != 0)
                 throw std::runtime_error("invalid Apple root certificate");
@@ -965,9 +968,7 @@ Identity IdentityStore::make_identity() const {
     result.hardware_hash = hex(hardware);
     result.routing_info = "0";
     result.serial_number = requested_serial_;
-    result.client_info =
-        "<iPhone15,2> <iPhone OS;27.2.1;24B156> "
-        "<com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+    result.client_info = "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
     result.timezone = "UTC";
     result.locale = "en_US";
     result.created_at = unix_time();
@@ -997,7 +998,7 @@ Identity IdentityStore::read_identity() const {
     result.routing_info = json_string_field(text, "routing_info").value_or("0");
     result.serial_number = json_string_field(text, "serial_number").value_or("");
     result.client_info = json_string_field(text, "client_info").value_or(
-        "<iPhone15,2> <iPhone OS;27.2.1;24B156> <com.apple.AuthKit/1 (com.apple.akd/1.0)>");
+        "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>");
     result.timezone = json_string_field(text, "timezone").value_or("UTC");
     result.locale = json_string_field(text, "locale").value_or("en_US");
     result.created_at = json_integer_field(text, "created_at").value_or(0);
@@ -1035,6 +1036,12 @@ Identity IdentityStore::load_or_create() {
             std::vector<std::uint8_t>(identity_.device_id.begin(), identity_.device_id.end()));
         if (identity_.local_user_hash != expected_lu) {
             identity_.local_user_hash = expected_lu;
+            remove_private_file(directory_ / "gsa_profile.bin");
+            changed = true;
+        }
+        const std::string expected_client_info = "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        if (identity_.client_info.rfind("<iPhone", 0) == 0 || identity_.client_info.empty()) {
+            identity_.client_info = expected_client_info;
             remove_private_file(directory_ / "gsa_profile.bin");
             changed = true;
         }
@@ -1171,14 +1178,12 @@ void Daemon::provision_gsa() {
         throw std::runtime_error("device clock is outside ADI range");
     }
     std::map<std::string, std::string> headers = {
-        {"User-Agent", "akd/1.0"},
+        {"User-Agent", "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"},
         {"Content-Type", "application/x-www-form-urlencoded"},
         {"X-Mme-Device-Id", current.device_id},
         {"X-Apple-I-MD-LU", current.local_user_hash},
-        {"X-MMe-Client-Info",
-         "<MacBookPro18,3> <macOS;13.1;22C65> "
-         "<com.apple.AuthKit/1 (com.apple.akd/1.0)>"},
-        {"X-Apple-Client-App-Name", "akd"},
+        {"X-MMe-Client-Info", current.client_info},
+        {"X-Apple-Client-App-Name", "Setup"},
         {"X-Apple-I-Client-Time", utc_time(now)},
         {"X-Apple-I-TimeZone", "UTC"},
         {"X-Apple-Locale", "en_US"}};

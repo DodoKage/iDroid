@@ -786,11 +786,38 @@ static void idroid_apply_anisette_to_dict(NSMutableDictionary *result, const idr
     idroid_dict_set_header_ci(result, @"X-Apple-Locale", idroid_string_from_c(values->x_apple_locale));
 }
 
+static BOOL idroid_url_is_icloud_host(NSURL *url) {
+    NSString *host = [[url host] lowercaseString];
+    if (host.length == 0) return NO;
+    return [host isEqualToString:@"icloud.com"] ||
+           [host hasSuffix:@".icloud.com"] ||
+           [host isEqualToString:@"icloud.com.cn"] ||
+           [host hasSuffix:@".icloud.com.cn"];
+}
+
+static BOOL idroid_url_is_aa_token_exchange(NSURL *url) {
+    NSString *host = [[url host] lowercaseString];
+    NSString *path = [url path];
+    if (host.length == 0 || path.length == 0) return NO;
+    if (![host isEqualToString:@"setup.icloud.com"] &&
+        ![host isEqualToString:@"setup.icloud.com.cn"]) return NO;
+    return [path hasPrefix:@"/setup/iosbuddy/loginDelegates"] ||
+           [path hasPrefix:@"/setup/prefpane/loginDelegates"] ||
+           [path hasPrefix:@"/setup/signin/v2/login"] ||
+           [path hasPrefix:@"/setup/account/loginOrCreateAccount"];
+}
+
 static void idroid_align_headers_only(id request) {
     idroid_anisette_t values;
+    NSURL *url;
+    BOOL is_icloud;
+    NSString *did;
     if (!idroid_is_apple_request_object(request) ||
         ![request respondsToSelector:@selector(setValue:forHTTPHeaderField:)]) return;
     if (!idroid_get_anisette_values(&values, YES)) return;
+    url = [request respondsToSelector:@selector(URL)] ? [request URL] : nil;
+    is_icloud = idroid_url_is_icloud_host(url);
+    did = idroid_string_from_c(values.x_mme_device_id);
     idroid_set_request_header_if_present(request, @"X-Apple-I-MD",
                                          idroid_string_from_c(values.x_apple_i_md));
     idroid_set_request_header_if_present(request, @"X-Apple-I-MD-M",
@@ -801,8 +828,16 @@ static void idroid_align_headers_only(id request) {
                                          idroid_string_from_c(values.x_apple_i_md_lu));
     idroid_set_request_header_if_present(request, @"X-MMe-Client-Info",
                                          idroid_string_from_c(values.x_mme_client_info));
-    idroid_set_request_header_if_present(request, @"X-Mme-Device-Id",
-                                         idroid_string_from_c(values.x_mme_device_id));
+    idroid_set_request_header_if_present(request, @"X-Mme-Device-Id", did);
+    idroid_set_request_header_if_present(request, @"X-Apple-I-Provisioning-Device-Id", did);
+    if (is_icloud) {
+        idroid_set_request_header_if_present(request, @"Device-UDID", did);
+        idroid_set_request_header_if_present(request, @"X-Apple-Device-Id", did);
+        if ([request respondsToSelector:@selector(valueForHTTPHeaderField:)] &&
+            [request valueForHTTPHeaderField:@"X-Client-UDID"] != nil) {
+            idroid_set_request_header_if_present(request, @"X-Client-UDID", did);
+        }
+    }
     idroid_set_request_header_if_present(request, @"X-Apple-I-SRL-NO",
                                          idroid_string_from_c(values.x_apple_i_srl_no));
     idroid_set_request_header_if_present(request, @"X-Apple-I-Client-Time",
@@ -998,6 +1033,196 @@ static void idroid_AKAbsintheSigner_signatureForURLRequestCompletion(id self, SE
     }
     NSString *signature = idroid_nac_signature_for_data([request HTTPBody]);
     if (completion != nil) completion(signature, signature == nil ? idroid_protocol_error(@"NAC unavailable") : nil);
+}
+
+static NSDictionary *idroid_AADeviceProvisioningSession_info(id self, SEL selector) {
+    Class cls = object_getClass(self);
+    Ivar dsid_ivar = cls != Nil ? class_getInstanceVariable(cls, "_dsid") : NULL;
+    if (dsid_ivar != NULL && ivar_getOffset(dsid_ivar) > 0 && object_getIvar(self, dsid_ivar) == nil) {
+        return nil;
+    }
+    idroid_anisette_t values;
+    if (idroid_get_anisette_values(&values, NO) &&
+        values.x_apple_i_md_m[0] != '\0' && values.x_apple_i_md[0] != '\0') {
+        return @{
+            @"mid_data": idroid_string_from_c(values.x_apple_i_md_m),
+            @"otp_data": idroid_string_from_c(values.x_apple_i_md)
+        };
+    }
+    return idroid_call_original_id(self, selector);
+}
+
+static id idroid_align_aa_token_exchange_request(id req_obj) {
+    if (req_obj == nil || ![req_obj isKindOfClass:[NSURLRequest class]]) return req_obj;
+    NSURL *url = [(NSURLRequest *)req_obj URL];
+    if (!idroid_url_is_aa_token_exchange(url)) return req_obj;
+    idroid_anisette_t values;
+    if (!idroid_get_anisette_values(&values, NO)) return req_obj;
+    NSMutableURLRequest *mreq = [req_obj isKindOfClass:[NSMutableURLRequest class]]
+        ? (NSMutableURLRequest *)req_obj : [(NSURLRequest *)req_obj mutableCopy];
+    if (mreq == nil) return req_obj;
+    NSString *did = idroid_string_from_c(values.x_mme_device_id);
+    idroid_set_request_header_if_present(mreq, @"X-MMe-Client-Info",
+                                         idroid_string_from_c(values.x_mme_client_info));
+    idroid_set_request_header_if_present(mreq, @"X-Mme-Device-Id", did);
+    idroid_set_request_header_if_present(mreq, @"Device-UDID", did);
+    idroid_set_request_header_if_present(mreq, @"X-Apple-I-Provisioning-Device-Id", did);
+    if ([mreq valueForHTTPHeaderField:@"X-Client-UDID"] != nil)
+        idroid_set_request_header_if_present(mreq, @"X-Client-UDID", did);
+    if ([mreq valueForHTTPHeaderField:@"X-Apple-Device-Id"] != nil)
+        idroid_set_request_header_if_present(mreq, @"X-Apple-Device-Id", did);
+    idroid_set_request_header_if_present(mreq, @"X-Apple-I-MD-LU",
+                                         idroid_string_from_c(values.x_apple_i_md_lu));
+    idroid_set_request_header_if_present(mreq, @"X-Apple-I-SRL-NO",
+                                         idroid_string_from_c(values.x_apple_i_srl_no));
+    idroid_set_request_header_if_present(mreq, @"X-Apple-MD",
+                                         idroid_string_from_c(values.x_apple_i_md));
+    idroid_set_request_header_if_present(mreq, @"X-Apple-MD-M",
+                                         idroid_string_from_c(values.x_apple_i_md_m));
+    if ([[url path] hasPrefix:@"/setup/prefpane/loginDelegates"] &&
+        [mreq valueForHTTPHeaderField:@"X-MMe-Nas-Qualify"] == nil) {
+        NSString *sig = idroid_nac_signature_for_data([mreq HTTPBody]);
+        if (sig.length > 0) [mreq setValue:sig forHTTPHeaderField:@"X-MMe-Nas-Qualify"];
+    }
+    return mreq;
+}
+
+static id idroid_AARequest_urlRequest(id self, SEL selector) {
+    id req_obj = idroid_call_original_id(self, selector);
+    if (req_obj == nil || ![req_obj isKindOfClass:[NSURLRequest class]]) return req_obj;
+    NSURL *url = [(NSURLRequest *)req_obj URL];
+    if (!idroid_url_is_icloud_host(url)) return req_obj;
+    NSMutableURLRequest *mreq = [req_obj isKindOfClass:[NSMutableURLRequest class]]
+        ? (NSMutableURLRequest *)req_obj : [(NSURLRequest *)req_obj mutableCopy];
+    if (mreq != nil) {
+        idroid_align_headers_only(mreq);
+        return mreq;
+    }
+    return req_obj;
+}
+
+static id idroid_AALoginRequest_urlRequest(id self, SEL selector) {
+    id req_obj = idroid_call_original_id(self, selector);
+    return idroid_align_aa_token_exchange_request(req_obj);
+}
+
+static void idroid_AAURLSessionContext_appleIDHeaders(id self, SEL selector, id session,
+                                                       id task, id response,
+                                                       void (^completion)(BOOL, NSDictionary *)) {
+    typedef void (*fn)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *));
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp == NULL) {
+        if (completion != nil) completion(NO, nil);
+        return;
+    }
+    id req = nil;
+    if (task != nil && [task respondsToSelector:@selector(currentRequest)]) req = [task currentRequest];
+    if (req == nil && task != nil && [task respondsToSelector:@selector(originalRequest)]) req = [task originalRequest];
+    NSURL *url = [req isKindOfClass:[NSURLRequest class]] ? [(NSURLRequest *)req URL] : nil;
+    if (!idroid_url_is_icloud_host(url) || completion == nil) {
+        ((fn)imp)(self, selector, session, task, response, completion);
+        return;
+    }
+    BOOL has_client_udid = ([req isKindOfClass:[NSURLRequest class]] &&
+                            [(NSURLRequest *)req valueForHTTPHeaderField:@"X-Client-UDID"] != nil);
+    void (^cb)(BOOL, NSDictionary *) = [completion copy];
+    ((fn)imp)(self, selector, session, task, response, ^(BOOL should_retry, NSDictionary *hdrs_in) {
+        idroid_anisette_t values;
+        if (should_retry && idroid_get_anisette_values(&values, YES)) {
+            NSMutableDictionary *m = [hdrs_in isKindOfClass:[NSDictionary class]]
+                ? [hdrs_in mutableCopy] : [[NSMutableDictionary alloc] initWithCapacity:10];
+            NSString *did = idroid_string_from_c(values.x_mme_device_id);
+            idroid_dict_set_header_ci(m, @"X-MMe-Client-Info", idroid_string_from_c(values.x_mme_client_info));
+            idroid_dict_set_header_ci(m, @"X-Mme-Device-Id", did);
+            idroid_dict_set_header_ci(m, @"Device-UDID", did);
+            idroid_dict_set_header_ci(m, @"X-Apple-I-Provisioning-Device-Id", did);
+            idroid_dict_set_header_ci(m, @"X-Apple-Device-Id", did);
+            if (has_client_udid) idroid_dict_set_header_ci(m, @"X-Client-UDID", did);
+            idroid_dict_set_header_ci(m, @"X-Apple-I-MD-LU", idroid_string_from_c(values.x_apple_i_md_lu));
+            if (values.x_apple_i_srl_no[0] != '\0')
+                idroid_dict_set_header_ci(m, @"X-Apple-I-SRL-NO", idroid_string_from_c(values.x_apple_i_srl_no));
+            cb(should_retry, [m copy]);
+            return;
+        }
+        cb(should_retry, hdrs_in);
+    });
+}
+
+static id idroid_patch_prefpane_delegates_dsid(id http_response, id data) {
+    if (![http_response isKindOfClass:[NSHTTPURLResponse class]] || ![data isKindOfClass:[NSData class]])
+        return data;
+    NSHTTPURLResponse *hr = (NSHTTPURLResponse *)http_response;
+    NSData *body = (NSData *)data;
+    if (hr.statusCode != 200 || ![[hr.URL path] hasPrefix:@"/setup/prefpane/loginDelegates"] ||
+        body.length == 0 || body.length >= 262144) return data;
+    NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
+    id root = [NSPropertyListSerialization propertyListWithData:body options:0 format:&fmt error:nil];
+    if (![root isKindOfClass:[NSDictionary class]] || root[@"dsid"] != nil) return data;
+    NSDictionary *delegates = [root[@"delegates"] isKindOfClass:[NSDictionary class]] ? root[@"delegates"] : nil;
+    NSDictionary *mm = [delegates[@"com.apple.mobileme"] isKindOfClass:[NSDictionary class]] ? delegates[@"com.apple.mobileme"] : nil;
+    NSDictionary *sd = [mm[@"service-data"] isKindOfClass:[NSDictionary class]] ? mm[@"service-data"] : nil;
+    NSDictionary *info = [sd[@"appleAccountInfo"] isKindOfClass:[NSDictionary class]] ? sd[@"appleAccountInfo"] : nil;
+    id dsid = info[@"dsid"] ?: info[@"dsPrsID"];
+    if ([dsid isKindOfClass:[NSNumber class]]) dsid = [dsid stringValue];
+    if (![dsid isKindOfClass:[NSString class]] || [(NSString *)dsid length] == 0) return data;
+    NSMutableDictionary *patched = [root mutableCopy];
+    patched[@"dsid"] = dsid;
+    NSData *out = [NSPropertyListSerialization dataWithPropertyList:patched format:fmt options:0 error:nil];
+    return out.length > 0 ? out : data;
+}
+
+typedef id (*idroid_aa_resp_init_fn)(__attribute__((ns_consumed)) id, SEL, id, id, id)
+    __attribute__((ns_returns_retained));
+
+__attribute__((ns_returns_retained))
+static id idroid_AAResponse_initMedia(__attribute__((ns_consumed)) id self, SEL selector,
+                                      id http_response, id data, id media_type) {
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp == NULL) return nil;
+    data = idroid_patch_prefpane_delegates_dsid(http_response, data);
+    return ((idroid_aa_resp_init_fn)imp)(self, selector, http_response, data, media_type);
+}
+
+static void idroid_AKResourceLoadDelegate_signRequestCompletion(id self, SEL selector, id request,
+                                                                 void (^completion)(BOOL, NSError *)) {
+    typedef void (*fn)(id, SEL, id, void (^)(BOOL, NSError *));
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp == NULL) {
+        idroid_align_headers_only(request);
+        if (completion != nil) completion(YES, nil);
+        return;
+    }
+    void (^cb)(BOOL, NSError *) = completion != nil ? [completion copy] : nil;
+    ((fn)imp)(self, selector, request, ^(BOOL ok, NSError *err) {
+        if (ok) idroid_align_headers_only(request);
+        if (cb != nil) cb(ok, err);
+    });
+}
+
+static void idroid_RUIHTTPRequest_loadRequest(id self, SEL selector, id request) {
+    typedef void (*fn)(id, SEL, id);
+    idroid_align_headers_only(request);
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp != NULL) ((fn)imp)(self, selector, request);
+}
+
+static id idroid_AKPushHelper_publicAPSToken(id self, SEL selector) {
+    Class cls = object_getClass(self);
+    Ivar conn_ivar = cls != Nil ? class_getInstanceVariable(cls, "_apsConnection") : NULL;
+    if (conn_ivar != NULL && ivar_getOffset(conn_ivar) > 0 && object_getIvar(self, conn_ivar) != nil) {
+        return idroid_call_original_id(self, selector);
+    }
+    return nil;
+}
+
+static BOOL idroid_AKPushHelper_shouldProcessPush(id self, SEL selector, id message, id account) {
+    typedef BOOL (*fn)(id, SEL, id, id);
+    if (message != nil && [message respondsToSelector:sel_registerName("command")]) {
+        NSUInteger cmd = ((NSUInteger (*)(id, SEL))objc_msgSend)(message, sel_registerName("command"));
+        if (cmd == 100) return NO;
+    }
+    IMP imp = idroid_original_imp(self, selector);
+    return imp == NULL ? NO : ((fn)imp)(self, selector, message, account);
 }
 
 static void idroid_CDP_handle(id self, SEL selector, id context, id provider,
@@ -1334,6 +1559,14 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AAURLSessionContext", "_additionalAbsintheHeadersForData:withFlowID:completion:", (IMP)idroid_AAURLSessionContext_headers, NO},
     {"AKAbsintheSigner", "signatureForURLRequest:", (IMP)idroid_AKAbsintheSigner_signatureForURLRequest, NO},
     {"AKAbsintheSigner", "signatureForURLRequest:completionHandler:", (IMP)idroid_AKAbsintheSigner_signatureForURLRequestCompletion, NO},
+    {"AADeviceProvisioningSession", "deviceProvisioningInfo", (IMP)idroid_AADeviceProvisioningSession_info, NO},
+    {"AARequest", "urlRequest", (IMP)idroid_AARequest_urlRequest, NO},
+    {"AALoginDelegatesRequest", "urlRequest", (IMP)idroid_AALoginRequest_urlRequest, NO},
+    {"AALoginAccountRequest", "urlRequest", (IMP)idroid_AALoginRequest_urlRequest, NO},
+    {"AAURLSessionContext", "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", (IMP)idroid_AAURLSessionContext_appleIDHeaders, NO},
+    {"AAResponse", "initWithHTTPResponse:data:mediaType:", (IMP)idroid_AAResponse_initMedia, NO},
+    {"AKAppleIDPushHelperService", "_publicAPSToken", (IMP)idroid_AKPushHelper_publicAPSToken, NO},
+    {"AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:", (IMP)idroid_AKPushHelper_shouldProcessPush, NO},
 
     {"CDPDClientHandler", "handleCloudDataProtectionStateWithContext:uiProvider:completion:", (IMP)idroid_CDP_handle, NO},
     {"CDPDClientHandler", "repairCloudDataProtectionStateWithContext:uiProvider:completion:", (IMP)idroid_CDP_repair, NO},
@@ -1364,6 +1597,7 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AAUISignOutController", "_dataclassOptions", (IMP)idroid_AAUISignOutController_dataclassOptions, NO},
 
     {"NSMutableURLRequest", "ak_addAnisetteHeaders", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addAttestationDataHeaders", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
     {"NSMutableURLRequest", "ak_addClientInfoHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
     {"NSMutableURLRequest", "ak_addDeviceUDIDHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
     {"NSMutableURLRequest", "ak_addProvisioningUDIDHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
@@ -1385,6 +1619,9 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AKAppleIDServerResourceLoadDelegate", "signRequest:", (IMP)idroid_AKResourceLoadDelegate_signRequest, NO},
     {"AKAppleIDServerResourceLoadDelegate", "signRequestWithBasicHeaders:", (IMP)idroid_AKResourceLoadDelegate_signRequest, NO},
     {"AKAppleIDServerResourceLoadDelegate", "signRequestWithCommonHeaders:", (IMP)idroid_AKResourceLoadDelegate_signRequest, NO},
+    {"AKAppleIDServerResourceLoadDelegate", "signRequest:withCompletionHandler:", (IMP)idroid_AKResourceLoadDelegate_signRequestCompletion, NO},
+    {"RUIHTTPRequest", "loadRequest:", (IMP)idroid_RUIHTTPRequest_loadRequest, NO},
+    {"RUIHTTPRequest", "_loadRequestMain:", (IMP)idroid_RUIHTTPRequest_loadRequest, NO},
     {"AIASRequest", "URLRequest", (IMP)idroid_AIASSession_request, NO},
     {"AIASSession", "URLRequest", (IMP)idroid_AIASSession_request, NO},
     {"AIASSession", "request", (IMP)idroid_AIASSession_request, NO},
