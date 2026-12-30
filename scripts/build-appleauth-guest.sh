@@ -22,8 +22,8 @@ build_dylib() {
   xcrun --sdk "$sdk" clang++ -arch "$arch" "$min_flag" -O2 -Wall -Wextra -std=c++20 -fobjc-arc -fblocks \
     -Iguest/appleauth -fvisibility=hidden -dynamiclib -Wl,-not_for_dyld_shared_cache \
     -install_name "$install_name" \
-    guest/appleauth/apple_auth_compat.mm \
-    "$TMP/auth_protocol-$sdk.o" -framework Foundation \
+    guest/appleauth/interpose_hooks.mm guest/appleauth/apple_auth_compat.mm \
+    "$TMP/auth_protocol-$sdk.o" -framework Foundation -framework Security \
     -o "$TMP/$(basename "$output")"
   codesign -f -s - "$TMP/$(basename "$output")" 2>/dev/null
   mv -f "$TMP/$(basename "$output")" "$output"

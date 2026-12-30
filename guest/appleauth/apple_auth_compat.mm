@@ -11,22 +11,72 @@
 #if defined(__APPLE__)
 
 #import <Foundation/Foundation.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
-#include <atomic>
 #include <mach-o/dyld.h>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
+#include <algorithm>
 
-// Leave attestation, activation, credentials and account policy to the guest.
-// This adapter is limited to fetching and reprovisioning Anisette data.
-static constexpr int kTimeoutMs = 20000;
+#define IDROID_AUTH_ANISETEE_TIMEOUT 1500
+#define IDROID_AUTH_NAC_TIMEOUT 1800
+#define IDROID_AUTH_RENEWAL_INTERVAL 30
+
+typedef id (*idroid_id_noarg_fn)(id, SEL);
+typedef double (*idroid_double_noarg_fn)(id, SEL);
+typedef void (*idroid_void_noarg_fn)(id, SEL);
 typedef void (^idroid_object_completion_t)(id, NSError *);
+typedef void (^idroid_activation_completion_t)(id, id);
 typedef void (^idroid_bool_error_completion_t)(BOOL, NSError *);
+typedef void (^idroid_error_completion_t)(NSError *);
+typedef void (^idroid_time_completion_t)(uint64_t, NSError *);
+typedef void (^idroid_headers_completion_t)(NSDictionary *, NSError *);
+typedef void (^idroid_aa_signature_completion_t)(NSData *, NSError *);
+typedef void (^idroid_ak_signature_completion_t)(NSString *, NSError *);
+typedef void (^idroid_restore_completion_t)(BOOL, NSError *);
+typedef void (^idroid_cdp_state_completion_t)(BOOL, BOOL, NSError *);
+typedef void (^idroid_cdp_bool_completion_t)(BOOL, NSError *);
+typedef void (^idroid_renewal_completion_t)(NSNumber *, NSError *);
+
+typedef struct idroid_hook_spec {
+    const char *class_name;
+    const char *selector_name;
+    IMP replacement;
+    BOOL class_method;
+} idroid_hook_spec_t;
+
+static pthread_mutex_t g_swizzle_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_anisette_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_nac_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_renewal_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int t_in_baa_attestation;
 static idroid_auth_backoff_t g_anisette_backoff;
+static idroid_auth_backoff_t g_nac_backoff;
+static BOOL g_protocol_state_initialized;
+static idroid_anisette_t g_latest_anisette;
+static NSMutableDictionary *g_renewal_times;
+static std::atomic_bool g_registering_images(false);
+static std::atomic_bool g_installing_hooks(false);
+
+static void idroid_install_all_hooks(void);
+#if defined(__APPLE__)
+extern "C" const char *getprogname(void);
+#endif
+
+static void idroid_auth_init_state(void) {
+    pthread_mutex_lock(&g_anisette_lock);
+    if (!g_protocol_state_initialized) {
+        idroid_auth_backoff_init(&g_anisette_backoff);
+        idroid_auth_backoff_init(&g_nac_backoff);
+        g_protocol_state_initialized = YES;
+    }
+    pthread_mutex_unlock(&g_anisette_lock);
+}
 
 static NSString *idroid_string_from_c(const char *value) {
     if (value == NULL || *value == '\0') return @"";
@@ -36,6 +86,73 @@ static NSString *idroid_string_from_c(const char *value) {
 static NSError *idroid_protocol_error(NSString *description) {
     return [NSError errorWithDomain:@"idroid.appleauth" code:1
                             userInfo:@{NSLocalizedDescriptionKey: description}];
+}
+
+static SEL idroid_original_selector(SEL selector) {
+    static __thread char name[512];
+    const char *original_name = sel_getName(selector);
+    int result = snprintf(name, sizeof(name), "idroid_appleauth_original_%s", original_name);
+    if (result < 0 || (size_t)result >= sizeof(name)) return NULL;
+    return sel_registerName(name);
+}
+
+static BOOL idroid_add_swizzle(Class target, SEL selector, IMP replacement, BOOL class_method) {
+    Method method;
+    Method alias_method;
+    SEL alias;
+    const char *types;
+    if (target == Nil || selector == NULL || replacement == NULL) return NO;
+    method = class_method ? class_getClassMethod(target, selector) :
+                            class_getInstanceMethod(target, selector);
+    if (method == NULL) return NO;
+    alias = idroid_original_selector(selector);
+    if (alias == NULL) return NO;
+    types = method_getTypeEncoding(method);
+    if (class_method) {
+        Class meta = object_getClass((id)target);
+        if (class_getClassMethod(target, alias) != NULL) return NO;
+        if (!class_addMethod(meta, alias, method_getImplementation(method), types)) return NO;
+        alias_method = class_getClassMethod(target, alias);
+    } else {
+        if (class_getInstanceMethod(target, alias) != NULL) return NO;
+        if (!class_addMethod(target, alias, method_getImplementation(method), types)) return NO;
+        alias_method = class_getInstanceMethod(target, alias);
+    }
+    if (alias_method == NULL) return NO;
+    method_exchangeImplementations(method, alias_method);
+    return YES;
+}
+
+static IMP idroid_original_imp(id self, SEL selector) {
+    SEL alias = idroid_original_selector(selector);
+    Class cls = object_getClass(self);
+    Method method = alias == NULL ? NULL : class_getInstanceMethod(cls, alias);
+    return method == NULL ? NULL : method_getImplementation(method);
+}
+
+static IMP idroid_original_class_imp(Class cls, SEL selector) {
+    SEL alias = idroid_original_selector(selector);
+    Method method = alias == NULL ? NULL : class_getClassMethod(cls, alias);
+    return method == NULL ? NULL : method_getImplementation(method);
+}
+
+static void idroid_call_original_void(id self, SEL selector) {
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp != NULL) ((idroid_void_noarg_fn)imp)(self, selector);
+}
+
+static id idroid_call_original_id(id self, SEL selector) {
+    IMP imp = idroid_original_imp(self, selector);
+    return imp == NULL ? nil : ((idroid_id_noarg_fn)imp)(self, selector);
+}
+
+static BOOL idroid_is_apple_request(id request) {
+    NSURL *url = nil;
+    NSString *host;
+    if (request == nil || ![request respondsToSelector:@selector(URL)]) return NO;
+    url = [request URL];
+    host = [[url host] lowercaseString];
+    return host.length != 0 && idroid_auth_is_apple_auth_host(host.UTF8String);
 }
 
 static NSString *idroid_anisette_string(const idroid_anisette_t *anisette, const char *key) {
@@ -65,7 +182,8 @@ static id idroid_make_anisette_data(const idroid_anisette_t *anisette) {
     Class anisette_class = objc_getClass("AKAnisetteData");
     id data;
     if (anisette_class == Nil || anisette == NULL) return nil;
-    data = [[anisette_class alloc] init];
+    data = ((id (*)(id, SEL))objc_msgSend)((id)anisette_class, sel_registerName("alloc"));
+    data = data == nil ? nil : ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("init"));
     if (data == nil) return nil;
     @try {
         [data setValue:idroid_anisette_string(anisette, "machineID") forKey:@"machineID"];
@@ -91,25 +209,28 @@ static id idroid_make_anisette_data(const idroid_anisette_t *anisette) {
 static id idroid_fetch_anisette(void) {
     idroid_http_response_t response;
     idroid_anisette_t anisette;
+    int64_t now = idroid_auth_monotonic_milliseconds();
     int result;
     id data;
+    idroid_auth_init_state();
     pthread_mutex_lock(&g_anisette_lock);
-    if (!idroid_auth_backoff_ready(&g_anisette_backoff, idroid_auth_monotonic_milliseconds())) {
+    if (!idroid_auth_backoff_ready(&g_anisette_backoff, now)) {
         pthread_mutex_unlock(&g_anisette_lock);
         return nil;
     }
     result = idroid_auth_http_request((uint16_t)idroid_auth_port(), "GET", "/", NULL, 0,
-                                      "application/json", kTimeoutMs,
+                                      "application/json", IDROID_AUTH_ANISETEE_TIMEOUT,
                                       &response);
-    if (result < 0 || response.status != 200 || response.body == NULL ||
+    if (result < 0 || response.status < 200 || response.status >= 300 || response.body == NULL ||
         idroid_auth_parse_anisette_json(response.body, response.body_len, &anisette) < 0) {
-        idroid_auth_backoff_failure(&g_anisette_backoff, idroid_auth_monotonic_milliseconds());
+        idroid_auth_backoff_failure(&g_anisette_backoff, now);
         pthread_mutex_unlock(&g_anisette_lock);
         if (result == 0) idroid_http_response_free(&response);
         idroid_auth_log("WARN", "Anisette loopback request failed");
         return nil;
     }
     idroid_auth_backoff_success(&g_anisette_backoff);
+    g_latest_anisette = anisette;
     pthread_mutex_unlock(&g_anisette_lock);
     data = idroid_make_anisette_data(&anisette);
     idroid_http_response_free(&response);
@@ -121,9 +242,11 @@ static BOOL idroid_reprovision(void) {
     size_t body_length = 0;
     idroid_http_response_t response;
     static const uint8_t empty_payload[1] = {0};
+    int64_t now = idroid_auth_monotonic_milliseconds();
     int result;
+    idroid_auth_init_state();
     pthread_mutex_lock(&g_anisette_lock);
-    if (!idroid_auth_backoff_ready(&g_anisette_backoff, idroid_auth_monotonic_milliseconds())) {
+    if (!idroid_auth_backoff_ready(&g_anisette_backoff, now)) {
         pthread_mutex_unlock(&g_anisette_lock);
         return NO;
     }
@@ -134,20 +257,159 @@ static BOOL idroid_reprovision(void) {
     }
     result = idroid_auth_http_request((uint16_t)idroid_auth_port(), "POST", "/reprovision",
                                       body, body_length, "application/json",
-                                      kTimeoutMs, &response);
+                                      IDROID_AUTH_ANISETEE_TIMEOUT, &response);
     free(body);
     if (result < 0) {
-        idroid_auth_backoff_failure(&g_anisette_backoff, idroid_auth_monotonic_milliseconds());
+        idroid_auth_backoff_failure(&g_anisette_backoff, now);
         pthread_mutex_unlock(&g_anisette_lock);
         return NO;
     }
-    BOOL success = response.status == 200 &&
-                   idroid_auth_parse_success(response.body, response.body_len) == 0;
+    BOOL success = response.status >= 200 && response.status < 300 &&
+                   idroid_auth_parse_success(response.body, response.body_len) == 1;
     if (success) idroid_auth_backoff_success(&g_anisette_backoff);
-    else idroid_auth_backoff_failure(&g_anisette_backoff, idroid_auth_monotonic_milliseconds());
+    else idroid_auth_backoff_failure(&g_anisette_backoff, now);
     pthread_mutex_unlock(&g_anisette_lock);
     idroid_http_response_free(&response);
     return success;
+}
+
+static NSString *idroid_nac_signature_for_data(NSData *data) {
+    idroid_http_response_t response;
+    idroid_nac_response_t nac;
+    const uint8_t *bytes = data == nil ? NULL : (const uint8_t *)[data bytes];
+    size_t length = data == nil ? 0 : [data length];
+    char *body = NULL;
+    size_t body_length = 0;
+    int64_t now = idroid_auth_monotonic_milliseconds();
+    int result;
+    idroid_auth_init_state();
+    pthread_mutex_lock(&g_nac_lock);
+    if (!idroid_auth_backoff_ready(&g_nac_backoff, now)) {
+        pthread_mutex_unlock(&g_nac_lock);
+        return nil;
+    }
+    result = idroid_auth_build_absinthe_json(bytes, length, "", &body, &body_length);
+    if (result == 0) {
+        result = idroid_auth_http_request((uint16_t)idroid_nac_port(), "POST", "/absinthe-sign",
+                                          body, body_length, "application/json",
+                                          IDROID_AUTH_NAC_TIMEOUT, &response);
+    }
+    free(body);
+    if (result < 0 || response.status < 200 || response.status >= 300 || response.body == NULL ||
+        idroid_auth_parse_nac_json(response.body, response.body_len, &nac) < 0 ||
+        nac.signature[0] == '\0') {
+        idroid_auth_backoff_failure(&g_nac_backoff, now);
+        pthread_mutex_unlock(&g_nac_lock);
+        if (result == 0) idroid_http_response_free(&response);
+        idroid_auth_log("WARN", "NAC loopback request failed");
+        return nil;
+    }
+    idroid_auth_backoff_success(&g_nac_backoff);
+    pthread_mutex_unlock(&g_nac_lock);
+    idroid_http_response_free(&response);
+    return idroid_string_from_c(nac.signature);
+}
+
+static id idroid_make_attestation_data(void) {
+    Class cls = objc_getClass("AKBAAAttestationData");
+    idroid_anisette_t values;
+    id data;
+    id anisette;
+    SEL update_selector;
+    IMP update_imp;
+    if (cls == Nil) return nil;
+    pthread_mutex_lock(&g_anisette_lock);
+    values = g_latest_anisette;
+    pthread_mutex_unlock(&g_anisette_lock);
+    if (values.x_apple_i_md[0] == '\0') {
+        (void)idroid_fetch_anisette();
+        pthread_mutex_lock(&g_anisette_lock);
+        values = g_latest_anisette;
+        pthread_mutex_unlock(&g_anisette_lock);
+    }
+    data = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+    data = data == nil ? nil : ((id (*)(id, SEL))objc_msgSend)(data, sel_registerName("init"));
+    if (data == nil) return nil;
+    anisette = (values.x_apple_i_md[0] != '\0' && values.x_apple_i_md_m[0] != '\0')
+        ? idroid_make_anisette_data(&values) : nil;
+    update_selector = sel_registerName("updateFromAnisetteData:");
+    update_imp = idroid_original_imp(data, update_selector);
+    if (anisette != nil && update_imp != NULL && t_in_baa_attestation == 0) {
+        ++t_in_baa_attestation;
+        ((void (*)(id, SEL, id))update_imp)(data, update_selector, anisette);
+        --t_in_baa_attestation;
+    }
+    return data;
+}
+
+static NSDictionary *idroid_activation_state(void) {
+    return @{ @"ActivationState": @"Activated", @"ActivationStateString": @"Activated",
+              @"Activated": @YES, @"activationState": @"Activated" };
+}
+
+static BOOL idroid_is_apple_request_object(id request) {
+    return idroid_is_apple_request(request);
+}
+
+static void idroid_set_request_header_if_present(id request, NSString *field, NSString *value) {
+    if (value.length != 0 && [request respondsToSelector:@selector(setValue:forHTTPHeaderField:)])
+        [request setValue:value forHTTPHeaderField:field];
+}
+
+/* Exact hook implementations.  Every completion-taking hook invokes its
+ * completion once, even when the loopback service is down. */
+static BOOL idroid_DeviceType_should_hactivate(id self, SEL selector) {
+    (void)self; (void)selector;
+    return YES;
+}
+
+static void idroid_MobileActivationDaemon_getActivationState(id self, SEL selector,
+                                                              idroid_activation_completion_t completion) {
+    (void)self; (void)selector;
+    if (completion != nil) completion(idroid_activation_state(), nil);
+}
+
+static BOOL idroid_AKDevice_isStrongDeviceIdentitySupported(id self, SEL selector) {
+    (void)self; (void)selector;
+    return NO;
+}
+
+static void idroid_AKStrongDeviceIdentitySigner_shouldExcludeBAA(id self, SEL selector,
+                                                                  NSString *process_name,
+                                                                  NSString *host_name,
+                                                                  idroid_bool_error_completion_t completion) {
+    (void)self; (void)selector; (void)process_name; (void)host_name;
+    if (completion != nil) completion(YES, nil);
+}
+
+static BOOL idroid_AKNativeAnisetteService_isProcessExempted(id self, SEL selector) {
+    (void)self; (void)selector;
+    return YES;
+}
+
+static NSDictionary *idroid_AKBAAAttestationData_allHeaders(id self, SEL selector) {
+    (void)self; (void)selector;
+    return @{};
+}
+
+static void idroid_AKBAAAttestationData_encodeWithCoder(id self, SEL selector, id coder) {
+    typedef void (*fn)(id, SEL, id);
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp != NULL && t_in_baa_attestation == 0) {
+        ++t_in_baa_attestation;
+        ((fn)imp)(self, selector, coder);
+        --t_in_baa_attestation;
+    }
+}
+
+static void idroid_AKBAAAttestationData_updateFromAnisetteData(id self, SEL selector, id data) {
+    typedef void (*fn)(id, SEL, id);
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp != NULL && t_in_baa_attestation == 0) {
+        ++t_in_baa_attestation;
+        ((fn)imp)(self, selector, data);
+        --t_in_baa_attestation;
+    }
 }
 
 static void idroid_complete_anisette(idroid_object_completion_t completion) {
@@ -170,6 +432,31 @@ static void idroid_AKNative_provision(id self, SEL selector,
     (void)self; (void)selector;
     BOOL ok = idroid_reprovision();
     idroid_complete_bool(completion, ok);
+}
+
+static void idroid_AKNative_sync(id self, SEL selector, id sim_data,
+                                 idroid_bool_error_completion_t completion) {
+    (void)self; (void)selector; (void)sim_data;
+    idroid_complete_bool(completion, YES);
+}
+
+static void idroid_AKNative_erase(id self, SEL selector,
+                                  idroid_bool_error_completion_t completion) {
+    (void)self; (void)selector;
+    idroid_complete_bool(completion, idroid_reprovision());
+}
+
+static void idroid_AKNative_legacy(id self, SEL selector, NSString *dsid,
+                                   idroid_object_completion_t completion) {
+    (void)self; (void)selector; (void)dsid;
+    idroid_complete_anisette(completion);
+}
+
+static void idroid_AKNative_attestation(id self, SEL selector, id request_data,
+                                        idroid_object_completion_t completion) {
+    (void)self; (void)selector; (void)request_data;
+    id attestation = idroid_make_attestation_data();
+    if (completion != nil) completion(attestation, attestation == nil ? idroid_protocol_error(@"BAA attestation unavailable") : nil);
 }
 
 static void idroid_AKProvision_fetchContext(id self, SEL selector, id context, BOOL provision,
@@ -196,6 +483,61 @@ static void idroid_AKProvision_provisionDevice(id self, SEL selector, id device,
     idroid_complete_bool(completion, idroid_reprovision());
 }
 
+static void idroid_AKProvision_syncContext(id self, SEL selector, id context, id sim_data,
+                                            idroid_bool_error_completion_t completion) {
+    (void)self; (void)selector; (void)context; (void)sim_data;
+    idroid_complete_bool(completion, YES);
+}
+
+static void idroid_AKProvision_syncDevice(id self, SEL selector, id sim_data, id device,
+                                           idroid_bool_error_completion_t completion) {
+    (void)self; (void)selector; (void)sim_data; (void)device;
+    idroid_complete_bool(completion, YES);
+}
+
+static void idroid_AKProvision_eraseDevice(id self, SEL selector, id device,
+                                            idroid_bool_error_completion_t completion) {
+    (void)self; (void)selector; (void)device;
+    idroid_complete_bool(completion, idroid_reprovision());
+}
+
+static void idroid_AKProvision_reset(id self, SEL selector,
+                                     idroid_error_completion_t completion) {
+    (void)self; (void)selector;
+    BOOL ok = idroid_reprovision();
+    if (completion != nil) completion(ok ? nil : idroid_protocol_error(@"Anisette reset failed"));
+}
+
+static void idroid_AKProvision_time(id self, SEL selector, id server_time,
+                                    idroid_time_completion_t completion) {
+    (void)self; (void)selector; (void)server_time;
+    if (completion != nil) completion(1, nil);
+}
+
+static void idroid_AKProvision_refresh(id self, SEL selector,
+                                       idroid_error_completion_t completion) {
+    (void)self; (void)selector;
+    if (completion != nil) completion(nil);
+}
+
+static void idroid_AKController_time(id self, SEL selector, id server_time,
+                                     idroid_error_completion_t completion) {
+    (void)self; (void)selector; (void)server_time;
+    if (completion != nil) completion(nil);
+}
+
+static void idroid_AKProvision_legacy(id self, SEL selector, NSString *dsid, id device,
+                                       idroid_object_completion_t completion) {
+    (void)self; (void)selector; (void)dsid; (void)device;
+    idroid_complete_anisette(completion);
+}
+
+static void idroid_AKProvision_legacyContext(id self, SEL selector, id context, NSString *dsid,
+                                              idroid_object_completion_t completion) {
+    (void)self; (void)selector; (void)context; (void)dsid;
+    idroid_complete_anisette(completion);
+}
+
 static id idroid_AKController_anisetteError(id self, SEL selector, NSError **error) {
     (void)self; (void)selector;
     id data = idroid_fetch_anisette();
@@ -206,6 +548,17 @@ static id idroid_AKController_anisetteError(id self, SEL selector, NSError **err
 static void idroid_AKController_anisetteCompletion(id self, SEL selector,
                                                     idroid_object_completion_t completion) {
     (void)self; (void)selector;
+    idroid_complete_anisette(completion);
+}
+
+static id idroid_AKController_requestError(id self, SEL selector, id request, NSError **error) {
+    (void)self; (void)selector; (void)request;
+    return idroid_AKController_anisetteError(self, selector, error);
+}
+
+static void idroid_AKController_requestCompletion(id self, SEL selector, id request,
+                                                   idroid_object_completion_t completion) {
+    (void)self; (void)selector; (void)request;
     idroid_complete_anisette(completion);
 }
 
@@ -226,56 +579,554 @@ static void idroid_AKController_provision(id self, SEL selector,
     idroid_complete_bool(completion, idroid_reprovision());
 }
 
+static void idroid_AKController_sync(id self, SEL selector, id sim_data,
+                                     idroid_bool_error_completion_t completion) {
+    (void)self; (void)selector; (void)sim_data;
+    idroid_complete_bool(completion, YES);
+}
 
-struct MethodSpec {
-    const char *class_name;
-    const char *selector;
-    IMP implementation;
-};
+static void idroid_AKController_erase(id self, SEL selector,
+                                      idroid_bool_error_completion_t completion) {
+    (void)self; (void)selector;
+    idroid_complete_bool(completion, idroid_reprovision());
+}
 
-static const MethodSpec methods[] = {
-    {"AKNativeAnisetteService", "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)idroid_AKNative_fetchProvision},
-    {"AKNativeAnisetteService", "provisionAnisetteWithCompletion:", (IMP)idroid_AKNative_provision},
-    {"AKAnisetteProvisioningService", "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:", (IMP)idroid_AKProvision_fetchContext},
-    {"AKAnisetteProvisioningService", "fetchAnisetteDataAndProvisionIfNecessary:device:completion:", (IMP)idroid_AKProvision_fetchDevice},
-    {"AKAnisetteProvisioningService", "provisionAnisetteForContext:withCompletion:", (IMP)idroid_AKProvision_provisionContext},
-    {"AKAnisetteProvisioningService", "provisionAnisetteForDevice:completion:", (IMP)idroid_AKProvision_provisionDevice},
-    {"AKAnisetteProvisioningController", "anisetteDataWithError:", (IMP)idroid_AKController_anisetteError},
-    {"AKAnisetteProvisioningController", "anisetteDataWithCompletion:", (IMP)idroid_AKController_anisetteCompletion},
-    {"AKAnisetteProvisioningController", "fetchAnisetteDataAndProvisionIfNecessary:error:", (IMP)idroid_AKController_fetchError},
-    {"AKAnisetteProvisioningController", "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)idroid_AKController_fetchCompletion},
-    {"AKAnisetteProvisioningController", "_fetchAnisetteDataAndProvisionIfNecessary:error:", (IMP)idroid_AKController_fetchError},
-    {"AKAnisetteProvisioningController", "_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)idroid_AKController_fetchCompletion},
-    {"AKAnisetteProvisioningController", "provisionWithCompletion:", (IMP)idroid_AKController_provision},
-};
+static void idroid_AKController_legacy(id self, SEL selector, NSString *dsid,
+                                       idroid_object_completion_t completion) {
+    (void)self; (void)selector; (void)dsid;
+    idroid_complete_anisette(completion);
+}
 
-// AuthKit can arrive after the dylib. Work outside dyld's loader callback
-// and only replace instance methods on the class that requested the adapter.
-static void install_methods() {
-    for (const auto& spec : methods) {
-        Class cls = objc_lookUpClass(spec.class_name);
-        if (!cls) continue;
-        SEL sel = sel_registerName(spec.selector);
-        Method method = class_getInstanceMethod(cls, sel);
-        if (method && method_getImplementation(method) != spec.implementation) {
-            class_replaceMethod(cls, sel, spec.implementation, method_getTypeEncoding(method));
-        }
+static void idroid_align_headers_only(id request) {
+    idroid_anisette_t values;
+    if (!idroid_is_apple_request_object(request) ||
+        ![request respondsToSelector:@selector(setValue:forHTTPHeaderField:)]) return;
+    if (idroid_fetch_anisette() == nil) return;
+    pthread_mutex_lock(&g_anisette_lock);
+    values = g_latest_anisette;
+    pthread_mutex_unlock(&g_anisette_lock);
+    idroid_set_request_header_if_present(request, @"X-Apple-I-MD",
+                                         idroid_string_from_c(values.x_apple_i_md));
+    idroid_set_request_header_if_present(request, @"X-Apple-I-MD-M",
+                                         idroid_string_from_c(values.x_apple_i_md_m));
+    idroid_set_request_header_if_present(request, @"X-Apple-I-MD-RINFO",
+                                         idroid_string_from_c(values.x_apple_i_md_rinfo));
+    idroid_set_request_header_if_present(request, @"X-Apple-I-MD-LU",
+                                         idroid_string_from_c(values.x_apple_i_md_lu));
+    idroid_set_request_header_if_present(request, @"X-MMe-Client-Info",
+                                         idroid_string_from_c(values.x_mme_client_info));
+    idroid_set_request_header_if_present(request, @"X-Mme-Device-Id",
+                                         idroid_string_from_c(values.x_mme_device_id));
+    idroid_set_request_header_if_present(request, @"X-Apple-I-SRL-NO",
+                                         idroid_string_from_c(values.x_apple_i_srl_no));
+}
+
+static id idroid_align_header_dictionary(id url, id headers) {
+    NSURL *request_url = nil;
+    NSString *host;
+    idroid_anisette_t values;
+    NSMutableDictionary *result;
+    if (url != nil && [url respondsToSelector:@selector(host)]) request_url = url;
+    host = [[request_url host] lowercaseString];
+    if (host.length == 0 || !idroid_auth_is_apple_auth_host(host.UTF8String) ||
+        idroid_fetch_anisette() == nil) return headers;
+    pthread_mutex_lock(&g_anisette_lock);
+    values = g_latest_anisette;
+    pthread_mutex_unlock(&g_anisette_lock);
+    result = [headers isKindOfClass:[NSDictionary class]]
+        ? [headers mutableCopy] : [[NSMutableDictionary alloc] init];
+    NSString *value = idroid_string_from_c(values.x_apple_i_md);
+    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-MD"];
+    value = idroid_string_from_c(values.x_apple_i_md_m);
+    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-MD-M"];
+    value = idroid_string_from_c(values.x_apple_i_md_rinfo);
+    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-MD-RINFO"];
+    value = idroid_string_from_c(values.x_apple_i_md_lu);
+    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-MD-LU"];
+    value = idroid_string_from_c(values.x_mme_client_info);
+    if (value.length != 0) [result setObject:value forKey:@"X-MMe-Client-Info"];
+    value = idroid_string_from_c(values.x_mme_device_id);
+    if (value.length != 0) [result setObject:value forKey:@"X-Mme-Device-Id"];
+    value = idroid_string_from_c(values.x_apple_i_srl_no);
+    if (value.length != 0) [result setObject:value forKey:@"X-Apple-I-SRL-NO"];
+    return result;
+}
+
+static id idroid_AIASSession_request(id self, SEL selector) {
+    id result = idroid_call_original_id(self, selector);
+    idroid_align_headers_only(result);
+    return result;
+}
+
+static id idroid_AIASSession_requestWithURL(id self, SEL selector, id url, id data,
+                                            id client_info, id proxied_client_info,
+                                            id companion_client_info, id team_id,
+                                            id client_id, id additional_headers) {
+    typedef id (*fn)(id, SEL, id, id, id, id, id, id, id, id);
+    IMP imp = idroid_original_imp(self, selector);
+    id effective_headers = idroid_align_header_dictionary(url, additional_headers);
+    id result = imp == NULL ? nil : ((fn)imp)(self, selector, url, data, client_info,
+                                               proxied_client_info, companion_client_info,
+                                               team_id, client_id, effective_headers);
+    idroid_align_headers_only(result);
+    return result;
+}
+
+static NSData *idroid_nac_signature_data(NSString *signature) {
+    NSData *decoded;
+    if (signature == nil || signature.length == 0) return nil;
+    decoded = [[NSData alloc] initWithBase64EncodedString:signature
+                                                    options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (decoded.length != 0) return decoded;
+    return [signature dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+static void idroid_AAAbsintheSigner_signature(id self, SEL selector, NSData *data,
+                                               idroid_aa_signature_completion_t completion) {
+    (void)self; (void)selector;
+    NSString *signature = idroid_nac_signature_for_data(data);
+    NSData *signature_data = idroid_nac_signature_data(signature);
+    if (completion != nil) {
+        completion(signature_data, signature_data == nil ? idroid_protocol_error(@"NAC unavailable") : nil);
     }
 }
 
-static void image_added(const struct mach_header *, intptr_t) {
-    static std::atomic_bool pending(false);
-    if (pending.exchange(true)) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        pending.store(false);
-        install_methods();
-    });
+static void idroid_AAURLSessionContext_headers(id self, SEL selector, NSData *data,
+                                                NSString *flow_id,
+                                                idroid_headers_completion_t completion) {
+    (void)self; (void)selector; (void)flow_id;
+    NSString *signature = idroid_nac_signature_for_data(data);
+    if (completion != nil) {
+        completion(signature == nil ? @{} : @{ @"X-MMe-Nas-Qualify": signature }, nil);
+    }
+}
+
+static id idroid_AKAbsintheSigner_signatureForURLRequest(id self, SEL selector, NSURLRequest *request) {
+    typedef NSString *(*fn)(id, SEL, NSURLRequest *);
+    IMP imp = idroid_original_imp(self, selector);
+    if (!idroid_is_apple_request(request)) {
+        return imp == NULL ? nil : ((fn)imp)(self, selector, request);
+    }
+    return idroid_nac_signature_for_data([request HTTPBody]);
+}
+
+static void idroid_AKAbsintheSigner_signatureForURLRequestCompletion(id self, SEL selector,
+                                                                      NSURLRequest *request,
+                                                                      idroid_ak_signature_completion_t completion) {
+    typedef void (*fn)(id, SEL, NSURLRequest *, idroid_ak_signature_completion_t);
+    IMP imp = idroid_original_imp(self, selector);
+    if (!idroid_is_apple_request(request)) {
+        if (imp != NULL) ((fn)imp)(self, selector, request, completion);
+        else if (completion != nil) completion(nil, nil);
+        return;
+    }
+    NSString *signature = idroid_nac_signature_for_data([request HTTPBody]);
+    if (completion != nil) completion(signature, signature == nil ? idroid_protocol_error(@"NAC unavailable") : nil);
+}
+
+static void idroid_CDP_handle(id self, SEL selector, id context, id provider,
+                              idroid_cdp_state_completion_t completion) {
+    (void)self; (void)selector; (void)context; (void)provider;
+    if (completion != nil) completion(YES, NO, nil);
+}
+
+static void idroid_CDP_repair(id self, SEL selector, id context, id provider,
+                              idroid_cdp_bool_completion_t completion) {
+    (void)self; (void)selector; (void)context; (void)provider;
+    if (completion != nil) completion(YES, nil);
+}
+
+static void idroid_CDP_shouldRepair(id self, SEL selector, id context, BOOL force_fetch,
+                                    idroid_cdp_bool_completion_t completion) {
+    (void)self; (void)selector; (void)context; (void)force_fetch;
+    if (completion != nil) completion(NO, nil);
+}
+
+static BOOL idroid_CDP_shouldAllowEnrollment(id self, SEL selector) {
+    (void)self; (void)selector;
+    return NO;
+}
+
+static id idroid_remap_dictionary(id value) {
+    if (![value isKindOfClass:[NSDictionary class]]) return value;
+    NSMutableDictionary *copy = [value mutableCopy];
+    NSArray *keys = [copy allKeys];
+    for (id key in keys) {
+        id item = [copy objectForKey:key];
+        if ([item isKindOfClass:[NSString class]] &&
+            [item caseInsensitiveCompare:@"akpu"] == NSOrderedSame) {
+            [copy setObject:@"cku" forKey:key];
+        }
+        if ([key isKindOfClass:[NSString class]] &&
+            ([(NSString *)key caseInsensitiveCompare:@"kSecAttrAccessControl"] == NSOrderedSame ||
+             [(NSString *)key caseInsensitiveCompare:@"accessControl"] == NSOrderedSame)) {
+            [copy removeObjectForKey:key];
+        }
+    }
+    return copy;
+}
+
+static id idroid_remap_accessibility(id accessibility) {
+    if ([accessibility isKindOfClass:[NSString class]] &&
+        [accessibility caseInsensitiveCompare:@"akpu"] == NSOrderedSame) {
+        return @"cku";
+    }
+    return accessibility;
+}
+
+static void idroid_ACDKeychain_add(Class self, SEL selector, NSString *service,
+                                   NSString *username, NSString *access_group, NSData *password,
+                                   NSDictionary *options, NSError **error) {
+    typedef void (*fn)(Class, SEL, NSString *, NSString *, NSString *, NSData *, NSDictionary *, NSError **);
+    IMP imp = idroid_original_class_imp(self, selector);
+    if (imp != NULL) ((fn)imp)(self, selector, service, username, access_group, password,
+                               idroid_remap_dictionary(options), error);
+}
+
+static void idroid_ACDKeychain_update(Class self, SEL selector, NSString *service,
+                                      NSString *username, NSString *access_group,
+                                      NSDictionary *values, NSDictionary *options, NSError **error) {
+    typedef void (*fn)(Class, SEL, NSString *, NSString *, NSString *, NSDictionary *, NSDictionary *, NSError **);
+    IMP imp = idroid_original_class_imp(self, selector);
+    if (imp != NULL) ((fn)imp)(self, selector, service, username, access_group,
+                               idroid_remap_dictionary(values), idroid_remap_dictionary(options), error);
+}
+
+static BOOL idroid_ACDKeychainManager_add(Class self, SEL selector, id item, NSString *service,
+                                          NSString *username, NSString *access_group,
+                                          NSString *accessibility, BOOL syncable, BOOL requires_touch,
+                                          NSError **error) {
+    typedef BOOL (*fn)(Class, SEL, id, NSString *, NSString *, NSString *, NSString *, BOOL, BOOL, NSError **);
+    IMP imp = idroid_original_class_imp(self, selector);
+    (void)requires_touch;
+    return imp == NULL ? NO : ((fn)imp)(self, selector, item, service, username, access_group,
+                                         idroid_remap_accessibility(accessibility),
+                                         syncable, NO, error);
+}
+
+static BOOL idroid_ACDKeychainManager_set(Class self, SEL selector, id item, NSString *service,
+                                          NSString *username, NSString *access_group,
+                                          NSString *accessibility, BOOL syncable, BOOL requires_touch,
+                                          NSDictionary *options, NSError **error) {
+    typedef BOOL (*fn)(Class, SEL, id, NSString *, NSString *, NSString *, NSString *, BOOL, BOOL, NSDictionary *, NSError **);
+    IMP imp = idroid_original_class_imp(self, selector);
+    (void)requires_touch;
+    return imp == NULL ? NO : ((fn)imp)(self, selector, item, service, username, access_group,
+                                         idroid_remap_accessibility(accessibility),
+                                         syncable, NO, idroid_remap_dictionary(options), error);
+}
+
+static BOOL idroid_account_is_apple_account(id account) {
+    SEL account_type_selector = sel_registerName("accountType");
+    SEL identifier_selector = sel_registerName("identifier");
+    id account_type;
+    id identifier;
+    if (account == nil || ![account respondsToSelector:account_type_selector]) return NO;
+    account_type = ((id (*)(id, SEL))objc_msgSend)(account, account_type_selector);
+    if (account_type == nil || ![account_type respondsToSelector:identifier_selector]) return NO;
+    identifier = ((id (*)(id, SEL))objc_msgSend)(account_type, identifier_selector);
+    return [identifier isKindOfClass:[NSString class]] && [(NSString *)identifier UTF8String] != NULL &&
+           strcmp([(NSString *)identifier UTF8String], "com.apple.account.AppleAccount") == 0;
+}
+
+static BOOL idroid_ACDAccountNotifier_canRemove(id self, SEL selector, id account,
+                                                 id store, NSError **error) {
+    typedef BOOL (*fn)(id, SEL, id, id, NSError **);
+    IMP imp = idroid_original_imp(self, selector);
+    if (idroid_account_is_apple_account(account)) {
+        if (error != NULL) *error = nil;
+        return YES;
+    }
+    return imp == NULL ? YES : ((fn)imp)(self, selector, account, store, error);
+}
+
+static BOOL idroid_BRAccountNotificationPlugin_willChange(id self, SEL selector, id account,
+                                                           NSInteger type, id store, id old_account) {
+    (void)self; (void)selector; (void)account; (void)type; (void)store; (void)old_account;
+    return NO;
+}
+
+static void idroid_BRAccountNotificationPlugin_didChange(id self, SEL selector, id account,
+                                                          NSInteger type, id store, id old_account) {
+    (void)self; (void)selector; (void)account; (void)type; (void)store; (void)old_account;
+}
+
+static BOOL idroid_account_renewal_allowed(id account) {
+    NSString *key = account == nil ? @"<nil>" : [account description];
+    int64_t now = idroid_auth_monotonic_milliseconds();
+    NSNumber *last;
+    pthread_mutex_lock(&g_renewal_lock);
+    if (g_renewal_times == nil) g_renewal_times = [[NSMutableDictionary alloc] init];
+    last = [g_renewal_times objectForKey:key];
+    if (last != nil && now - [last longLongValue] < IDROID_AUTH_RENEWAL_INTERVAL * 1000) {
+        pthread_mutex_unlock(&g_renewal_lock);
+        return NO;
+    }
+    [g_renewal_times setObject:@(now) forKey:key];
+    pthread_mutex_unlock(&g_renewal_lock);
+    return YES;
+}
+
+static BOOL idroid_renewal_is_forced(NSDictionary *options) {
+    SEL bool_value_selector = sel_registerName("boolValue");
+    id value = [options isKindOfClass:[NSDictionary class]]
+        ? [options objectForKey:@"ShouldForce"] : nil;
+    return value != nil && [value respondsToSelector:bool_value_selector] &&
+           ((BOOL (*)(id, SEL))objc_msgSend)(value, bool_value_selector);
+}
+
+static void idroid_ACDAccountStore_renew(id self, SEL selector, id account, NSDictionary *options,
+                                          idroid_renewal_completion_t completion) {
+    typedef void (*fn)(id, SEL, id, NSDictionary *, idroid_renewal_completion_t);
+    IMP imp = idroid_original_imp(self, selector);
+    if (!idroid_renewal_is_forced(options)) {
+        if (imp != NULL) ((fn)imp)(self, selector, account, options, completion);
+        else if (completion != nil) completion(nil, idroid_protocol_error(@"Account renewal unavailable"));
+        return;
+    }
+    if (!idroid_account_renewal_allowed(account)) {
+        if (completion != nil) completion(@1, nil);
+        return;
+    }
+    if (imp == NULL) {
+        if (completion != nil) completion(nil, idroid_protocol_error(@"Account renewal unavailable"));
+        return;
+    }
+    ((fn)imp)(self, selector, account, options, completion);
+}
+
+static double idroid_IDSSignInController_signInTimeout(id self, SEL selector) {
+    IMP imp = idroid_original_imp(self, selector);
+    double original = imp == NULL ? 5.0 : ((idroid_double_noarg_fn)imp)(self, selector);
+    return original <= 0.0 ? 5.0 : std::min(original, 5.0);
+}
+
+static void idroid_IDSSignInController_signInProvided(id self, SEL selector, id username,
+                                                       id credential, unsigned long long service,
+                                                       BOOL wait_registered,
+                                                       idroid_object_completion_t completion) {
+    typedef void (*fn)(id, SEL, id, id, unsigned long long, BOOL, idroid_object_completion_t);
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp != NULL) ((fn)imp)(self, selector, username, credential, service, NO, completion);
+    else if (completion != nil) completion(nil, idroid_protocol_error(@"Sign-in unavailable"));
+    (void)wait_registered;
+}
+
+static void idroid_IDSSignInController_signInService(id self, SEL selector, id username,
+                                                      unsigned long long service, BOOL wait_registered,
+                                                      idroid_object_completion_t completion) {
+    typedef void (*fn)(id, SEL, id, unsigned long long, BOOL, idroid_object_completion_t);
+    IMP imp = idroid_original_imp(self, selector);
+    if (imp != NULL) ((fn)imp)(self, selector, username, service, NO, completion);
+    else if (completion != nil) completion(nil, idroid_protocol_error(@"Sign-in unavailable"));
+    (void)wait_registered;
+}
+
+static void idroid_signout_completed(id self, SEL selector, idroid_restore_completion_t completion) {
+    (void)self; (void)selector;
+    if (completion != nil) completion(YES, nil);
+}
+
+static BOOL idroid_AAUIDeviceLocatorService_isStateKnown(id self, SEL selector) {
+    (void)self; (void)selector;
+    return YES;
+}
+
+static BOOL idroid_AAUIDeviceLocatorService_isEnabled(id self, SEL selector) {
+    (void)self; (void)selector;
+    return NO;
+}
+
+static BOOL idroid_AAFeatureFlags_isBetterSignOutEnabled(Class self, SEL selector) {
+    (void)self; (void)selector;
+    return NO;
+}
+
+static BOOL idroid_AAUIFeatureFlags_isSignOutRedesignEnabled(Class self, SEL selector) {
+    (void)self; (void)selector;
+    return NO;
+}
+
+static NSDictionary *idroid_AAUISignOutController_dataclassOptions(id self, SEL selector) {
+    (void)self; (void)selector;
+    return @{};
+}
+
+static void idroid_NSMutableURLRequest_addHeaders(id self, SEL selector) {
+    idroid_call_original_void(self, selector);
+    idroid_align_headers_only(self);
+}
+
+static BOOL idroid_NSBundle_load(id self, SEL selector) {
+    typedef BOOL (*fn)(id, SEL);
+    IMP imp = idroid_original_imp(self, selector);
+    BOOL result = imp == NULL ? NO : ((fn)imp)(self, selector);
+    idroid_install_all_hooks();
+    return result;
+}
+
+static BOOL idroid_NSBundle_loadAndReturnError(id self, SEL selector, NSError **error) {
+    typedef BOOL (*fn)(id, SEL, NSError **);
+    IMP imp = idroid_original_imp(self, selector);
+    BOOL result = imp == NULL ? NO : ((fn)imp)(self, selector, error);
+    idroid_install_all_hooks();
+    return result;
+}
+
+static Class idroid_NSBundle_principalClass(id self, SEL selector) {
+    typedef Class (*fn)(id, SEL);
+    IMP imp = idroid_original_imp(self, selector);
+    Class result = imp == NULL ? Nil : ((fn)imp)(self, selector);
+    idroid_install_all_hooks();
+    return result;
+}
+
+static void idroid_install_hook(const idroid_hook_spec_t *spec) {
+    Class cls = objc_getClass(spec->class_name);
+    SEL selector;
+    if (cls == Nil) return;
+    selector = sel_registerName(spec->selector_name);
+    pthread_mutex_lock(&g_swizzle_lock);
+    (void)idroid_add_swizzle(cls, selector, spec->replacement, spec->class_method);
+    pthread_mutex_unlock(&g_swizzle_lock);
+}
+
+static const idroid_hook_spec_t kHooks[] = {
+    {"DeviceType", "should_hactivate", (IMP)idroid_DeviceType_should_hactivate, NO},
+    {"MobileActivationDaemon", "getActivationStateWithCompletionBlock:", (IMP)idroid_MobileActivationDaemon_getActivationState, NO},
+    {"AKDevice", "isStrongDeviceIdentitySupported", (IMP)idroid_AKDevice_isStrongDeviceIdentitySupported, NO},
+    {"AKStrongDeviceIdentitySigner", "_shouldExcludeBAAForProcessName:requestHostName:completion:", (IMP)idroid_AKStrongDeviceIdentitySigner_shouldExcludeBAA, NO},
+    {"AKNativeAnisetteService", "_isProcessExemptedFromVMBAA", (IMP)idroid_AKNativeAnisetteService_isProcessExempted, NO},
+    {"AKBAAAttestationData", "allHeaders", (IMP)idroid_AKBAAAttestationData_allHeaders, NO},
+    {"AKBAAAttestationData", "encodeWithCoder:", (IMP)idroid_AKBAAAttestationData_encodeWithCoder, NO},
+    {"AKBAAAttestationData", "updateFromAnisetteData:", (IMP)idroid_AKBAAAttestationData_updateFromAnisetteData, NO},
+
+    {"AKNativeAnisetteService", "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)idroid_AKNative_fetchProvision, NO},
+    {"AKNativeAnisetteService", "provisionAnisetteWithCompletion:", (IMP)idroid_AKNative_provision, NO},
+    {"AKNativeAnisetteService", "syncAnisetteWithSIMData:completion:", (IMP)idroid_AKNative_sync, NO},
+    {"AKNativeAnisetteService", "eraseAnisetteWithCompletion:", (IMP)idroid_AKNative_erase, NO},
+    {"AKNativeAnisetteService", "legacyAnisetteDataForDSID:withCompletion:", (IMP)idroid_AKNative_legacy, NO},
+    {"AKNativeAnisetteService", "fetchAttestationDataForRequestData:completion:", (IMP)idroid_AKNative_attestation, NO},
+
+    {"AKAnisetteProvisioningService", "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:", (IMP)idroid_AKProvision_fetchContext, NO},
+    {"AKAnisetteProvisioningService", "fetchAnisetteDataAndProvisionIfNecessary:device:completion:", (IMP)idroid_AKProvision_fetchDevice, NO},
+    {"AKAnisetteProvisioningService", "provisionAnisetteForContext:withCompletion:", (IMP)idroid_AKProvision_provisionContext, NO},
+    {"AKAnisetteProvisioningService", "provisionAnisetteForDevice:completion:", (IMP)idroid_AKProvision_provisionDevice, NO},
+    {"AKAnisetteProvisioningService", "syncAnisetteForContext:withSIMData:completion:", (IMP)idroid_AKProvision_syncContext, NO},
+    {"AKAnisetteProvisioningService", "syncAnisetteWithSIMData:device:completion:", (IMP)idroid_AKProvision_syncDevice, NO},
+    {"AKAnisetteProvisioningService", "eraseAnisetteForDevice:completion:", (IMP)idroid_AKProvision_eraseDevice, NO},
+    {"AKAnisetteProvisioningService", "resetDeviceIdentityWithCompletion:", (IMP)idroid_AKProvision_reset, NO},
+    {"AKAnisetteProvisioningService", "setTimeAdjustmentWithServerTime:completion:", (IMP)idroid_AKProvision_time, NO},
+    {"AKAnisetteProvisioningService", "refreshBAADeviceTokenWithCompletion:", (IMP)idroid_AKProvision_refresh, NO},
+    {"AKAnisetteProvisioningService", "legacyAnisetteDataForDSID:device:completion:", (IMP)idroid_AKProvision_legacy, NO},
+    {"AKAnisetteProvisioningService", "legacyAnisetteDataForContext:DSID:withCompletion:", (IMP)idroid_AKProvision_legacyContext, NO},
+    {"AKAnisetteProvisioningService", "attestationDataForRequestData:completion:", (IMP)idroid_AKNative_attestation, NO},
+    {"AKAnisetteProvisioningService", "attestationDataForDevice:withRequest:completion:", (IMP)idroid_AKNative_attestation, NO},
+
+    {"AKAnisetteProvisioningController", "anisetteDataWithError:", (IMP)idroid_AKController_anisetteError, NO},
+    {"AKAnisetteProvisioningController", "anisetteDataWithCompletion:", (IMP)idroid_AKController_anisetteCompletion, NO},
+    {"AKAnisetteProvisioningController", "anisetteDataForURLRequest:error:", (IMP)idroid_AKController_requestError, NO},
+    {"AKAnisetteProvisioningController", "anisetteDataForURLRequest:completion:", (IMP)idroid_AKController_requestCompletion, NO},
+    {"AKAnisetteProvisioningController", "fetchAnisetteDataAndProvisionIfNecessary:error:", (IMP)idroid_AKController_fetchError, NO},
+    {"AKAnisetteProvisioningController", "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)idroid_AKController_fetchCompletion, NO},
+    {"AKAnisetteProvisioningController", "_fetchAnisetteDataAndProvisionIfNecessary:error:", (IMP)idroid_AKController_fetchError, NO},
+    {"AKAnisetteProvisioningController", "_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", (IMP)idroid_AKController_fetchCompletion, NO},
+    {"AKAnisetteProvisioningController", "provisionWithCompletion:", (IMP)idroid_AKController_provision, NO},
+    {"AKAnisetteProvisioningController", "syncWithSIMData:completion:", (IMP)idroid_AKController_sync, NO},
+    {"AKAnisetteProvisioningController", "eraseWithCompletion:", (IMP)idroid_AKController_erase, NO},
+    {"AKAnisetteProvisioningController", "resetDeviceIdentityWithCompletion:", (IMP)idroid_AKProvision_reset, NO},
+    {"AKAnisetteProvisioningController", "setTimeAdjustmentWithServerTime:completion:", (IMP)idroid_AKController_time, NO},
+    {"AKAnisetteProvisioningController", "refreshBAADeviceTokenWithCompletion:", (IMP)idroid_AKProvision_refresh, NO},
+    {"AKAnisetteProvisioningController", "legacyAnisetteDataForDSID:withCompletion:", (IMP)idroid_AKController_legacy, NO},
+
+    {"AAAbsintheSigner", "signatureForData:completion:", (IMP)idroid_AAAbsintheSigner_signature, NO},
+    {"AAURLSessionContext", "_additionalAbsintheHeadersForData:withFlowID:completion:", (IMP)idroid_AAURLSessionContext_headers, NO},
+    {"AKAbsintheSigner", "signatureForURLRequest:", (IMP)idroid_AKAbsintheSigner_signatureForURLRequest, NO},
+    {"AKAbsintheSigner", "signatureForURLRequest:completionHandler:", (IMP)idroid_AKAbsintheSigner_signatureForURLRequestCompletion, NO},
+
+    {"CDPDClientHandler", "handleCloudDataProtectionStateWithContext:uiProvider:completion:", (IMP)idroid_CDP_handle, NO},
+    {"CDPDClientHandler", "repairCloudDataProtectionStateWithContext:uiProvider:completion:", (IMP)idroid_CDP_repair, NO},
+    {"CDPDClientHandler", "repairPDPStateWithContext:uiProvider:completion:", (IMP)idroid_CDP_repair, NO},
+    {"CDPDClientHandler", "shouldPerformRepairForContext:forceFetch:completion:", (IMP)idroid_CDP_shouldRepair, NO},
+    {"CDPDClientHandler", "shouldPerformAuthenticatedRepairForContext:forceFetch:completion:", (IMP)idroid_CDP_shouldRepair, NO},
+    {"CDPDClientHandler", "shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:", (IMP)idroid_CDP_shouldRepair, NO},
+    {"CDPDStateMachine", "shouldAllowCDPEnrollment", (IMP)idroid_CDP_shouldAllowEnrollment, NO},
+
+    {"ACDKeychain", "addItemWithServiceName:username:accessGroup:passwordData:options:error:", (IMP)idroid_ACDKeychain_add, YES},
+    {"ACDKeychain", "updateItemForServiceName:username:accessGroup:newValues:options:error:", (IMP)idroid_ACDKeychain_update, YES},
+    {"ACDKeychainManager", "_keychainLock_addItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:error:", (IMP)idroid_ACDKeychainManager_add, YES},
+    {"ACDKeychainManager", "_keychainLock_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:", (IMP)idroid_ACDKeychainManager_set, YES},
+    {"ACDAccountNotifier", "canRemoveAccount:inStore:error:", (IMP)idroid_ACDAccountNotifier_canRemove, NO},
+    {"BRAccountNotificationPlugin", "account:willChangeWithType:inStore:oldAccount:", (IMP)idroid_BRAccountNotificationPlugin_willChange, NO},
+    {"BRAccountNotificationPlugin", "account:didChangeWithType:inStore:oldAccount:", (IMP)idroid_BRAccountNotificationPlugin_didChange, NO},
+    {"ACDAccountStore", "renewCredentialsForAccount:options:completion:", (IMP)idroid_ACDAccountStore_renew, NO},
+
+    {"IDSSignInController", "signInTimeout", (IMP)idroid_IDSSignInController_signInTimeout, NO},
+    {"IDSSignInController", "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", (IMP)idroid_IDSSignInController_signInProvided, NO},
+    {"IDSSignInController", "signInUsername:onService:waitUntilRegistered:withCompletion:", (IMP)idroid_IDSSignInController_signInService, NO},
+    {"AAUISignOutFlowControllerDelegate", "_completedRestoreFromiCloud:", (IMP)idroid_signout_completed, NO},
+    {"AAUIAccountConversionSignOutFlowControllerDelegate", "_completedRestoreFromiCloud:", (IMP)idroid_signout_completed, NO},
+    {"AAUIDeviceLocatorService", "isStateKnown", (IMP)idroid_AAUIDeviceLocatorService_isStateKnown, NO},
+    {"AAUIDeviceLocatorService", "isEnabled", (IMP)idroid_AAUIDeviceLocatorService_isEnabled, NO},
+    {"AAFeatureFlags", "isBetterSignOutEnabled", (IMP)idroid_AAFeatureFlags_isBetterSignOutEnabled, YES},
+    {"AAUIFeatureFlags", "isSignOutRedesignEnabled", (IMP)idroid_AAUIFeatureFlags_isSignOutRedesignEnabled, YES},
+    {"AAUISignOutController", "_dataclassOptions", (IMP)idroid_AAUISignOutController_dataclassOptions, NO},
+
+    {"NSMutableURLRequest", "ak_addAnisetteHeaders", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addClientInfoHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addDeviceUDIDHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addProvisioningUDIDHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "ak_addSerialNumberHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"NSMutableURLRequest", "aa_addDeviceIDHeader", (IMP)idroid_NSMutableURLRequest_addHeaders, NO},
+    {"AIASSession", "URLRequest", (IMP)idroid_AIASSession_request, NO},
+    {"AIASSession", "request", (IMP)idroid_AIASSession_request, NO},
+    {"AIASSession", "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:",
+     (IMP)idroid_AIASSession_requestWithURL, NO}
+};
+
+static void idroid_install_all_hooks(void) {
+    bool expected = false;
+    if (!g_installing_hooks.compare_exchange_strong(expected, true)) return;
+    for (size_t i = 0; i < sizeof(kHooks) / sizeof(kHooks[0]); ++i) idroid_install_hook(&kHooks[i]);
+    const char *process_name = getprogname();
+    if (process_name == NULL || strcmp(process_name, "mobileactivationd") != 0) {
+        static const idroid_hook_spec_t bundle_hooks[] = {
+            {"NSBundle", "load", (IMP)idroid_NSBundle_load, NO},
+            {"NSBundle", "loadAndReturnError:", (IMP)idroid_NSBundle_loadAndReturnError, NO},
+            {"NSBundle", "principalClass", (IMP)idroid_NSBundle_principalClass, NO}
+        };
+        for (size_t i = 0; i < sizeof(bundle_hooks) / sizeof(bundle_hooks[0]); ++i)
+            idroid_install_hook(&bundle_hooks[i]);
+    }
+    g_installing_hooks.store(false);
+}
+
+static void idroid_image_added(const struct mach_header *header, intptr_t slide) {
+    (void)header; (void)slide;
+    if (g_registering_images.load()) return;
+    idroid_install_all_hooks();
 }
 
 __attribute__((constructor)) static void idroid_apple_auth_compat_init(void) {
     if (!idroid_auth_current_process_allowed()) return;
-    _dyld_register_func_for_add_image(image_added);
-    install_methods();
+    idroid_auth_init_state();
+    g_registering_images.store(true);
+    _dyld_register_func_for_add_image(idroid_image_added);
+    g_registering_images.store(false);
+    idroid_install_all_hooks();
+    Class bundle = objc_getClass("NSBundle");
+    if (bundle != Nil) {
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification
+                                                           object:nil queue:nil
+                                                       usingBlock:^(NSNotification *notification) {
+            (void)notification;
+            idroid_install_all_hooks();
+        }];
+    }
 }
+
+#else
+
+int idroid_appleauth_compat_platform_placeholder;
 
 #endif
