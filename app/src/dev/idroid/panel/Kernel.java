@@ -426,6 +426,11 @@ final class Kernel {
         } else {
             clockBoot.delete();
         }
+        if (!safe && program.isEmpty() && AppleAuth.enabled(c, device)
+                && !extra.contains("--apple-auth")) {
+            AppleAuth.Launch appleAuth = AppleAuth.start(c, home, bootSerial);
+            cmd.addAll(appleAuth.options);
+        }
         int beforeExtra = cmd.size();
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
@@ -477,6 +482,7 @@ final class Kernel {
                 watchDisplay(c.getApplicationContext(), graphics.displayHost, process, ended, thisBoot);
             return State.RUNNING;
         } catch (IOException e) {
+            AppleAuth.stop();
             closeVideo();
             return launchFailed(c, boot, "cannot start ikernel", e);
         }
@@ -512,6 +518,7 @@ final class Kernel {
     }
 
     private static State launchFailed(Context c, BootStats boot, String reason, Exception e) {
+        AppleAuth.stop();
         synchronized (boot) { boot.failed = true; }
         ExitReport.save(c, 0, 0, 0);
         Log.e(TAG, reason, e);
@@ -1298,6 +1305,7 @@ final class Kernel {
     /** Powers the phone off: ends every guest process. */
     static synchronized void shutdown(Context c) {
         BackgroundService.stop();
+        AppleAuth.stop();
         powerOff(c, true);
     }
 
@@ -1595,6 +1603,7 @@ final class Kernel {
 
     /** `watch`: the processes in the watch's home, a companion's too. `others`: those of the other devices. */
     private static void killAll(boolean others, boolean watch) {
+        AppleAuth.stop();
         long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
@@ -1602,6 +1611,7 @@ final class Kernel {
         int uid = android.os.Process.myUid();
         int mine = 0;
         java.util.List<Integer> hosts = new java.util.ArrayList<>();
+        java.util.List<Integer> appleAuth = new java.util.ArrayList<>();
         for (File e : entries) {
             int pid;
             try {
@@ -1628,6 +1638,8 @@ final class Kernel {
                     android.os.Process.killProcess(pid);
                 } else if (exe.endsWith("/" + Gpu.HOST)) {
                     hosts.add(pid);
+                } else if (exe.endsWith("/" + AppleAuth.BINARY)) {
+                    appleAuth.add(pid);
                 } else {
                     for (String program : Gpu.PROGRAMS)
                         if (exe.endsWith("/" + program)) android.os.Process.killProcess(pid);
@@ -1649,8 +1661,26 @@ final class Kernel {
                 // gone
             }
         }
+        for (int pid : appleAuth) {
+            try {
+                Os.kill(pid, android.system.OsConstants.SIGTERM);
+            } catch (ErrnoException x) {
+                // gone
+            }
+        }
         long deadline = android.os.SystemClock.uptimeMillis() + HOST_EXIT_MS;
         for (int pid : hosts) {
+            while (new File("/proc/" + pid).exists() && android.os.SystemClock.uptimeMillis() < deadline) {
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException x) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            if (new File("/proc/" + pid).exists()) android.os.Process.killProcess(pid);
+        }
+        for (int pid : appleAuth) {
             while (new File("/proc/" + pid).exists() && android.os.SystemClock.uptimeMillis() < deadline) {
                 try {
                     Thread.sleep(50);
@@ -1691,6 +1721,7 @@ final class Kernel {
 
     private static boolean isManagedProgram(String exe) {
         if (exe.endsWith("/libikernel.so")) return true;
+        if (exe.endsWith("/" + AppleAuth.BINARY)) return true;
         for (String program : Gpu.PROGRAMS)
             if (exe.endsWith("/" + program)) return true;
         return false;

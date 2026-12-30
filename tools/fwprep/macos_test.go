@@ -699,3 +699,49 @@ func TestRemoveMacRestoreLog(t *testing.T) {
 		t.Errorf("another file went with it: %v", err)
 	}
 }
+
+func TestMacAppleAccountAgentStaysOnDemand(t *testing.T) {
+	root := t.TempDir()
+	rel := "System/Library/LaunchAgents"
+	orig := filepath.Join(root, rel+".orig")
+	if err := os.MkdirAll(orig, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "usr/libexec"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "usr/libexec/appleaccountd"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const name = "com.apple.appleaccountd.plist"
+	job := map[string]any{
+		"Label":            "com.apple.appleaccountd",
+		"ProgramArguments": []any{"/usr/libexec/appleaccountd"},
+		"RunAtLoad":        true,
+		"KeepAlive":        true,
+		"LaunchEvents":     map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+		"MachServices":     map[string]any{"com.apple.appleaccountd": true},
+	}
+	if err := writePlist(filepath.Join(orig, name), job); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneMacLaunchDir(root, rel, macCoreAgents, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, rel, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if _, err := plist.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, ok := got[key]; ok {
+			t.Errorf("Apple Account agent retained eager key %q", key)
+		}
+	}
+	if !reflect.DeepEqual(got["MachServices"], job["MachServices"]) {
+		t.Errorf("MachServices = %#v, want %#v", got["MachServices"], job["MachServices"])
+	}
+}

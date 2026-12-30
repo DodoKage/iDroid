@@ -98,6 +98,12 @@ STRIP="$(dirname "$CC")/llvm-strip"
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidkeygrab.so" app/jni/keygrab.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so \
   lib/arm64-v8a/libidroidkeygrab.so)
+if [ -f build/android/idroid-appleauth ]; then
+  "$STRIP" --strip-debug -o "$O/lib/arm64-v8a/libidroidappleauth.so" build/android/idroid-appleauth
+  (cd "$O" && zip -q base.apk lib/arm64-v8a/libidroidappleauth.so)
+else
+  echo "build-apk.sh: no build/android/idroid-appleauth: Apple Account sign-in unavailable"
+fi
 # Hardware rendering, where it is built (scripts/build-gpu.sh; gpu/README.md): the GPU's
 # host, its library and the library's compile helper, programs named as libraries like
 # ikernel, without their debug information; and iOS's side, the Metal bundle, as assets
@@ -211,6 +217,18 @@ if [ -f build/guest-airplay/H264H7.videoencoder ]; then
   (cd "$O" && zip -q base.apk assets/airplay/H264H7.videoencoder)
 else
   echo "build-apk.sh: no build/guest-airplay: iOS cannot mirror its screen to an AirPlay receiver"
+fi
+if [ -f build/guest-appleauth/idroid-apple-auth.dylib ]; then
+  mkdir -p "$O/assets/appleauth"
+  cp build/guest-appleauth/idroid-apple-auth.dylib "$O/assets/appleauth/"
+  (cd "$O" && zip -q -r base.apk assets/appleauth)
+else
+  echo "build-apk.sh: no build/guest-appleauth: Apple Account guest helper unavailable"
+fi
+if [ -f build/guest-appleauth/idroid-apple-auth-mac.dylib ]; then
+  mkdir -p "$O/assets/appleauth-mac"
+  cp build/guest-appleauth/idroid-apple-auth-mac.dylib "$O/assets/appleauth-mac/idroid-apple-auth.dylib"
+  (cd "$O" && zip -q -r base.apk assets/appleauth-mac)
 fi
 # The speaker's driver (scripts/build-audio.sh), which the app puts into the root at every boot
 # (app/src/.../GuestFiles.java).

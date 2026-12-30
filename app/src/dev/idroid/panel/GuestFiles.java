@@ -61,6 +61,9 @@ final class GuestFiles {
         if (device == Device.MAC) {
             copyCached(c, "assets/audio-mac/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
             copyCached(c, "assets/daemons-mac/", new File(root, "usr/libexec"));
+            // A Mac build may carry a separately targeted guest helper. Missing optional
+            // assets are harmless, so local APKs without the Apple Account helper still boot.
+            copyCached(c, "assets/appleauth-mac/", new File(root, "usr/libexec"));
             appCryptex(c, root, device);
             daemonJobs(c, root, false, null, null);
             timeZone(root, device);
@@ -98,6 +101,7 @@ final class GuestFiles {
             new File(root, "private/var/mobile/Library/SpringBoard/StatusBarOverrides.archive").delete();
         }
         copyCached(c, "assets/hooks-ios/", new File(root, "usr/lib"));
+        copyCached(c, "assets/appleauth/", new File(root, "usr/libexec"));
         // The HEVC (screen mirroring) and ftvc (mirroring, CarPlay) encoders in H264H7.videoencoder.
         // The cache patch mirroring needs is the phone's (tools/fwprep/cache.go).
         int videoEncoders = device == Device.PHONE

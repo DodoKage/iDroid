@@ -905,6 +905,9 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_bootstrap_uninstall)
             summaryRes = R.string.settings_bootstrap_uninstall_detail;
         else if (titleRes == R.string.settings_tweaks) summaryRes = R.string.settings_tweaks_detail;
+        else if (titleRes == R.string.settings_apple_auth) summaryRes = R.string.settings_apple_auth_detail;
+        else if (titleRes == R.string.settings_apple_auth_reset)
+            summaryRes = R.string.settings_apple_auth_reset_detail;
         else if (titleRes == R.string.settings_mac_keyboard_button)
             summaryRes = R.string.settings_mac_keyboard_button_detail;
         else if (titleRes == R.string.settings_mac_top_handle)
@@ -966,6 +969,14 @@ public final class SettingsActivity extends Activity {
         if (phone && current.installed(this)) {
             indexSetting(R.string.safe_start,
                     "safe boot launch crash 安全启动 启动失败 崩溃", Page.DEVICE,
+                    R.drawable.ic_ui_home_device, grey);
+        }
+        if (AppleAuth.supported(current)) {
+            indexSetting(R.string.settings_apple_auth,
+                    "apple account apple id icloud anisette nac sign in 苹果账户 苹果账号 登录", Page.DEVICE,
+                    R.drawable.ic_ui_home_device, grey);
+            indexSetting(R.string.settings_apple_auth_reset,
+                    "apple account apple id identity reset clear icloud 苹果账户 苹果账号 身份 重置 清除", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
         }
         indexSetting(R.string.settings_serial,
@@ -1522,6 +1533,32 @@ public final class SettingsActivity extends Activity {
                         BatteryLink.setWatchOnCharger(this, checked);
                         button.post(this::render);
                     });
+        }
+        if (AppleAuth.supported(current)) {
+            LinearLayout auth = group(null);
+            android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
+            String authKey = AppleAuth.ENABLED_PREFIX + current.model;
+            boolean authOn = AppleAuth.enabled(this, current);
+            ui.switchRow(auth, getString(R.string.settings_apple_auth),
+                    getString(R.string.settings_apple_auth_detail), authOn,
+                    (button, checked) -> {
+                        if (!checked) {
+                            prefs.edit().putBoolean(authKey, false).apply();
+                            return;
+                        }
+                        button.setChecked(false);
+                        Dialogs.builder(this)
+                                .setTitle(R.string.settings_apple_auth_confirm)
+                                .setMessage(R.string.settings_apple_auth_warning)
+                                .setNegativeButton(android.R.string.cancel, null)
+                                .setPositiveButton(R.string.settings_apple_auth_enable, (dialog, which) -> {
+                                    prefs.edit().putBoolean(authKey, true).apply();
+                                    render();
+                                }).show();
+                    });
+            row(auth, getString(R.string.settings_apple_auth_reset),
+                    getString(R.string.settings_apple_auth_reset_detail),
+                    v -> confirmResetAppleAuth(current));
         }
         g = group(getString(R.string.settings_advanced));
         String customSerial = Kernel.serial(this);
@@ -3820,6 +3857,32 @@ public final class SettingsActivity extends Activity {
                         });
                     }, "safe boot").start();
                 }).show();
+    }
+
+    private void confirmResetAppleAuth(Device current) {
+        Dialogs.builder(this)
+                .setTitle(R.string.settings_apple_auth_reset_confirm)
+                .setMessage(R.string.settings_apple_auth_reset_warning)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_apple_auth_reset_action,
+                        (dialog, which) -> resetAppleAuth(current))
+                .show();
+    }
+
+    private void resetAppleAuth(Device current) {
+        final android.content.Context app = getApplicationContext();
+        final String model = current.model;
+        final java.io.File home = current.home(app);
+        new Thread(() -> {
+            boolean ok = AppleAuth.resetIdentity(app, home);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !model.equals(Device.current(this).model)) return;
+                android.widget.Toast.makeText(this,
+                        ok ? R.string.settings_apple_auth_reset_done
+                                : R.string.settings_apple_auth_reset_failed,
+                        android.widget.Toast.LENGTH_LONG).show();
+            });
+        }, "reset-apple-auth-identity").start();
     }
 
     private void confirmRepairPermissions(Device current) {

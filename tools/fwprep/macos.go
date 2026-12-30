@@ -910,7 +910,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.routined":                                     true,
 	"com.apple.amsaccountsd":                                 true,
 	"com.apple.amsengagementd":                               true,
-	"com.apple.appleaccountd":                                true,
 	"com.apple.parsecd":                                      true,
 	"com.apple.transparencyd":                                true,
 	"com.apple.ScreenTimeAgent":                              true,
@@ -967,7 +966,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-19\n"
+const macLaunchdPruneVersion = "mac-20\n"
 
 func hasMacAppCryptex(root string) bool {
 	_, err := os.Stat(filepath.Join(root, "System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/Info.plist"))

@@ -66,6 +66,7 @@ jobs:
           INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh scripts/build-hooks.sh scripts/build-daemon.sh scripts/build-stopwatch.sh \
+            scripts/build-appleauth-guest.sh guest/appleauth \
             scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
@@ -112,6 +113,7 @@ jobs:
           scripts/build-location.sh
           scripts/build-hooks.sh
           scripts/build-daemon.sh
+          scripts/build-appleauth-guest.sh
       - name: CarPlay display encoder tests
         run: scripts/test-ftvc.sh
       - name: Metal bundles
@@ -125,7 +127,7 @@ jobs:
         run: |
           mkdir -p build/ios
           tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
-            guest-location guest-hooks guest-daemon guest-stopwatch \
+            guest-location guest-hooks guest-daemon guest-stopwatch guest-appleauth \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
@@ -184,6 +186,20 @@ jobs:
           [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
           test -f "$JAR"
           command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - uses: actions/cache/restore@v6
+        id: appleauth
+        with:
+          path: build/android/idroid-appleauth
+          key: appleauth-${{ env.NDK_VERSION }}-${{ hashFiles('tools/appleauth/**', 'scripts/build-appleauth.sh', 'scripts/build-appleauth-guest.sh') }}
+      - name: Apple Account helper
+        if: steps.appleauth.outputs.cache-hit != 'true'
+        run: scripts/build-appleauth.sh android
+      - uses: actions/cache/save@v6
+        if: github.event_name != 'pull_request' && steps.appleauth.outputs.cache-hit != 'true'
+        with:
+          path: build/android/idroid-appleauth
+          key: ${{ steps.appleauth.outputs.cache-primary-key }}
 
       - uses: actions/setup-go@v7
         with:
@@ -342,13 +358,14 @@ jobs:
             unzip -p build/apk/idroid.apk "assets/$lib" | cmp - "build/guest-stopwatch/$lib"
           done
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
-          for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so; do
+          for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so libidroidappleauth.so; do
             grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
               { echo "::error::APK has no lib/arm64-v8a/$lib"; exit 1; }
           done
           for asset in assets/daemons/idroid-daemon assets/daemons-tv/idroid-daemon \
                        assets/hooks-ios/launchdhook-idroid.dylib assets/hooks-ios/SystemHook-idroid.dylib \
-                       assets/hooks-tvos/launchdhook-idroid.dylib assets/hooks-tvos/SystemHook-idroid.dylib; do
+                       assets/hooks-tvos/launchdhook-idroid.dylib assets/hooks-tvos/SystemHook-idroid.dylib \
+                       assets/appleauth/idroid-apple-auth.dylib assets/appleauth-mac/idroid-apple-auth.dylib; do
             grep -q "$asset\$" build/apk-contents.txt ||
               { echo "::error::APK has no $asset"; exit 1; }
           done
