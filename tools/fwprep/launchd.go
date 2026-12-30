@@ -20,7 +20,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v44\n"
+const launchdPruneVersion = "p1-2-v45\n"
 
 const callServicesLabel = "com.apple.telephonyutilities.callservicesd"
 

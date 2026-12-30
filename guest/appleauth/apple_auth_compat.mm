@@ -6528,7 +6528,8 @@ static void apply_store_request_flags(id req, NSURL* url) {
   SEL ssoSel = sel_registerName("set_preventsAppSSO:");
   if ([req respondsToSelector:ssoSel]) ((void (*)(id, SEL, BOOL))objc_msgSend)(req, ssoSel, YES);
   NSString* host = url.host;
-  if (host && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"])) {
+  if (host && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"] ||
+               [host containsString:@"finance-app."] || [host containsString:@"amp-account."])) {
     SEL h3Sel = sel_registerName("setAssumesHTTP3Capable:");
     if ([req respondsToSelector:h3Sel]) ((void (*)(id, SEL, BOOL))objc_msgSend)(req, h3Sel, NO);
   }
@@ -6818,6 +6819,210 @@ static id hook_ss_unique_dev_id(id self, SEL _cmd) {
   NSString* g = get_cached_store_guid();
   if (g.length == 12) return g;
   return orig_ss_unique_dev_id ? orig_ss_unique_dev_id(self, _cmd) : nil;
+}
+
+static NSString* get_cached_nac_serial() {
+  NSString* srl = nil;
+  if (get_cached_gsa_identity(nullptr, nullptr, nullptr, &srl) &&
+      [srl isKindOfClass:[NSString class]] && srl.length >= 8) {
+    return srl;
+  }
+  return nil;
+}
+
+static id (*orig_ams_device_serial)(id, SEL) = nullptr;
+static id hook_ams_device_serial(id self, SEL _cmd) {
+  NSString* srl = get_cached_nac_serial();
+  if (srl.length >= 8) return srl;
+  return orig_ams_device_serial ? orig_ams_device_serial(self, _cmd) : nil;
+}
+
+static id (*orig_is_device_guid)(id, SEL) = nullptr;
+static id hook_is_device_guid(id self, SEL _cmd) {
+  NSString* g = get_cached_store_guid();
+  if (g.length == 12) return g;
+  return orig_is_device_guid ? orig_is_device_guid(self, _cmd) : nil;
+}
+
+static id (*orig_is_device_serial)(id, SEL) = nullptr;
+static id hook_is_device_serial(id self, SEL _cmd) {
+  NSString* srl = get_cached_nac_serial();
+  if (srl.length >= 8) return srl;
+  return orig_is_device_serial ? orig_is_device_serial(self, _cmd) : nil;
+}
+
+static id (*orig_ss_dev_sf)(id, SEL) = nullptr;
+static id hook_ss_dev_sf(id self, SEL _cmd) {
+  bool sfExplicit = false;
+  NSString* curSf = current_storefront(false, &sfExplicit);
+  if (sfExplicit && is_valid_storefront_str(curSf)) return curSf;
+  id r = orig_ss_dev_sf ? orig_ss_dev_sf(self, _cmd) : nil;
+  if (is_valid_storefront_str(r)) return r;
+  return is_valid_storefront_str(curSf) ? curSf : r;
+}
+
+// Rewriting POST /auth/v1/native to MacAppStore (dt:1) causes Apple MZAuth to omit the iOS-only
+// subtarget ("account.*") field on 5001 ("not yet been used in the iTunes Store" -> Review)
+// and similar account-wizard dialogs. Without subtarget starting with "account",
+// AMSFinanceDialogResponse leaves ams_commerceUIURL=NO, so AMSFinanceActionResponse opens the
+// raw convertWizard URL instead of wrapping it into http://?action=account&url=..., causing
+// AppStore's router to miss FallbackActionBuilder and fail with AMSErrorDomain:305 (srv=5002).
+// Restore the expected iOS account.* subtarget and align any stale serialNumber query parameter
+// to our NAC serial.
+static NSString* infer_account_subtarget_for_url(NSString* urlStr) {
+  if (![urlStr isKindOfClass:[NSString class]] || urlStr.length == 0) return nil;
+  NSURL* u = [NSURL URLWithString:urlStr];
+  NSString* host = u.host.lowercaseString;
+  NSString* path = u.path.lowercaseString;
+  if (host.length == 0 || path.length == 0) return nil;
+  if (![host hasSuffix:@".itunes.apple.com"] && ![host isEqualToString:@"itunes.apple.com"]) {
+    return nil;
+  }
+  if ([path containsString:@"convertwizard"]) return @"account.convertWizard";
+  if ([path containsString:@"signupwizard"]) return @"account.signupWizard";
+  if ([path containsString:@"accountsummary"]) return @"account.accountSummary";
+  if ([host hasPrefix:@"finance-app."] && [path hasPrefix:@"/account/"]) {
+    if ([path containsString:@"convert"]) return @"account.convert";
+    return @"account.summary";
+  }
+  return nil;
+}
+
+static NSString* align_serial_in_url_string(NSString* urlStr) {
+  if (![urlStr isKindOfClass:[NSString class]] || ![urlStr containsString:@"serialNumber="]) {
+    return urlStr;
+  }
+  NSString* srl = get_cached_nac_serial();
+  if (srl.length < 8) return urlStr;
+  NSURLComponents* comps = [NSURLComponents componentsWithString:urlStr];
+  if (!comps || comps.queryItems.count == 0) return urlStr;
+  bool changed = false;
+  NSMutableArray<NSURLQueryItem*>* items = [NSMutableArray arrayWithCapacity:comps.queryItems.count];
+  for (NSURLQueryItem* qi in comps.queryItems) {
+    if ([qi.name isEqualToString:@"serialNumber"] && ![qi.value isEqualToString:srl]) {
+      [items addObject:[NSURLQueryItem queryItemWithName:qi.name value:srl]];
+      changed = true;
+    } else {
+      [items addObject:qi];
+    }
+  }
+  if (!changed) return urlStr;
+  comps.queryItems = items;
+  return comps.string ?: urlStr;
+}
+
+static NSString* query_key_names_only(NSURL* u) {
+  if (!u) return @"none";
+  NSURLComponents* c = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
+  if (!c || c.queryItems.count == 0) return @"none";
+  NSMutableArray<NSString*>* keys = [NSMutableArray arrayWithCapacity:c.queryItems.count];
+  for (NSURLQueryItem* qi in c.queryItems) {
+    if (qi.name.length > 0) [keys addObject:qi.name];
+  }
+  return keys.count > 0 ? [keys componentsJoinedByString:@","] : @"none";
+}
+
+static id (*orig_ams_fin_dlg_action)(id, SEL, id, id) = nullptr;
+static id hook_ams_fin_dlg_action(id self, SEL _cmd, id buttonDict, id title) {
+  id effDict = buttonDict;
+  NSString* restoredSub = nil;
+  NSString* urlPath = nil;
+  if ([buttonDict isKindOfClass:[NSDictionary class]]) {
+    NSDictionary* bd = (NSDictionary*)buttonDict;
+    id uObj = bd[@"url"];
+    if ([uObj isKindOfClass:[NSString class]]) {
+      NSString* uStr = (NSString*)uObj;
+      NSString* inferred = infer_account_subtarget_for_url(uStr);
+      if (inferred.length > 0) {
+        id curSub = bd[@"subtarget"];
+        bool needSub = ![curSub isKindOfClass:[NSString class]] ||
+                       ![(NSString*)curSub hasPrefix:@"account"];
+        NSString* alignedUrl = align_serial_in_url_string(uStr);
+        bool needUrl = (alignedUrl != uStr && ![alignedUrl isEqualToString:uStr]);
+        if (needSub || needUrl) {
+          NSMutableDictionary* m = [bd mutableCopy];
+          if (needSub) {
+            m[@"subtarget"] = inferred;
+            restoredSub = inferred;
+          }
+          if (needUrl) {
+            m[@"url"] = alignedUrl;
+          }
+          effDict = [m copy];
+          NSURL* pu = [NSURL URLWithString:alignedUrl];
+          urlPath = pu.path ?: @"/";
+        }
+      }
+    }
+  }
+  id action = orig_ams_fin_dlg_action ? orig_ams_fin_dlg_action(self, _cmd, effDict, title) : nil;
+  if (restoredSub && action) {
+    BOOL isComm = [action respondsToSelector:sel_registerName("ams_commerceUIURL")]
+        ? ((BOOL (*)(id, SEL))objc_msgSend)(action, sel_registerName("ams_commerceUIURL")) : NO;
+    long actType = [action respondsToSelector:sel_registerName("ams_actionType")]
+        ? ((long (*)(id, SEL))objc_msgSend)(action, sel_registerName("ams_actionType")) : -1L;
+    logf("AMSFinanceDialogResponse restored subtarget=%s path=%s commerceUI=%d actionType=%ld",
+         restoredSub.UTF8String ?: "?", urlPath.UTF8String ?: "/", isComm ? 1 : 0, actType);
+  }
+  return action;
+}
+
+static id (*orig_ams_fin_deeplink)(id, SEL, id, id, long, BOOL, BOOL) = nullptr;
+static id hook_ams_fin_deeplink(id self, SEL _cmd, id urlObj, id taskInfo,
+                                long gotoType, BOOL isAccountURL, BOOL tidContinue) {
+  BOOL effIsAccount = isAccountURL;
+  NSURL* effUrl = [urlObj isKindOfClass:[NSURL class]] ? (NSURL*)urlObj : nil;
+  if (effUrl) {
+    NSString* uStr = effUrl.absoluteString;
+    if (infer_account_subtarget_for_url(uStr) != nil) {
+      if (!effIsAccount) effIsAccount = YES;
+      NSString* aligned = align_serial_in_url_string(uStr);
+      if (aligned != uStr && ![aligned isEqualToString:uStr]) {
+        NSURL* nu = [NSURL URLWithString:aligned];
+        if (nu) effUrl = nu;
+      }
+    }
+  }
+  id out = orig_ams_fin_deeplink
+      ? orig_ams_fin_deeplink(self, _cmd, effUrl ?: urlObj, taskInfo, gotoType, effIsAccount, tidContinue)
+      : nil;
+  if (effUrl && infer_account_subtarget_for_url(effUrl.absoluteString) != nil) {
+    NSURL* outUrl = [out isKindOfClass:[NSURL class]] ? (NSURL*)out : nil;
+    logf("AMSFinanceActionResponse deepLink goto=%ld isAcct=%d->%d in=%s out=%s://%s%s qkeys=[%s]",
+         gotoType, isAccountURL ? 1 : 0, effIsAccount ? 1 : 0,
+         effUrl.path.UTF8String ?: "/",
+         outUrl.scheme.UTF8String ?: "nil",
+         outUrl.host.UTF8String ?: "",
+         outUrl.path.UTF8String ?: "",
+         query_key_names_only(outUrl).UTF8String ?: "none");
+  }
+  return out;
+}
+
+static void (*orig_skui_acct_load_url)(id, SEL, id, id) = nullptr;
+static void hook_skui_acct_load_url(id self, SEL _cmd, id urlObj, id completion) {
+  NSURL* u = [urlObj isKindOfClass:[NSURL class]] ? (NSURL*)urlObj : nil;
+  if (u) {
+    logf("StoreKitUIService loadURL host=%s path=%s qkeys=[%s]",
+         u.host.UTF8String ?: "none", u.path.UTF8String ?: "/",
+         query_key_names_only(u).UTF8String ?: "none");
+  }
+  if (!orig_skui_acct_load_url) return;
+  if (completion) {
+    void (^origCb)(BOOL, NSError*) = [(void (^)(BOOL, NSError*))completion copy];
+    NSString* pathCopy = [u.path copy];
+    void (^wrap)(BOOL, NSError*) = ^(BOOL ok, NSError* err) {
+      logf("StoreKitUIService loadURL done path=%s ok=%d err=%s:%ld(%s)",
+           pathCopy.UTF8String ?: "/", ok ? 1 : 0,
+           err ? (err.domain.UTF8String ?: "?") : "none",
+           err ? static_cast<long>(err.code) : 0L,
+           err ? (err.localizedDescription.UTF8String ?: "nil") : "ok");
+      origCb(ok, err);
+    };
+    orig_skui_acct_load_url(self, _cmd, urlObj, wrap);
+  } else {
+    orig_skui_acct_load_url(self, _cmd, urlObj, completion);
+  }
 }
 
 static unsigned int hook_fp_ctx_unavailable(id, SEL, NSError* __autoreleasing* error) {
@@ -7539,6 +7744,16 @@ void install_all_hooks() {
     added += hook_method("AMSDevice", "deviceGUID", true, (IMP)hook_ams_device_guid, (IMP*)&orig_ams_device_guid);
     added += hook_method("AMSDevice", "uniqueDeviceId", true, (IMP)hook_ams_unique_dev_id, (IMP*)&orig_ams_unique_dev_id);
     added += hook_method("SSDevice", "uniqueDeviceIdentifier", false, (IMP)hook_ss_unique_dev_id, (IMP*)&orig_ss_unique_dev_id);
+    added += hook_method("AMSDevice", "serialNumber", true, (IMP)hook_ams_device_serial, (IMP*)&orig_ams_device_serial);
+    added += hook_method("ISDevice", "guid", false, (IMP)hook_is_device_guid, (IMP*)&orig_is_device_guid);
+    added += hook_method("ISDevice", "serialNumber", false, (IMP)hook_is_device_serial, (IMP*)&orig_is_device_serial);
+    added += hook_method("SSDevice", "storeFrontIdentifier", false, (IMP)hook_ss_dev_sf, (IMP*)&orig_ss_dev_sf);
+    added += hook_method("AMSFinanceDialogResponse", "_createActionFromButtonDictionary:title:", false,
+                         (IMP)hook_ams_fin_dlg_action, (IMP*)&orig_ams_fin_dlg_action);
+    added += hook_method("AMSFinanceActionResponse", "_deepLinkForURL:taskInfo:gotoType:isAccountURL:tidContinue:", true,
+                         (IMP)hook_ams_fin_deeplink, (IMP*)&orig_ams_fin_deeplink);
+    added += hook_method("ServiceAccountPageViewController", "loadURL:withCompletionBlock:", false,
+                         (IMP)hook_skui_acct_load_url, (IMP*)&orig_skui_acct_load_url);
 
     // accountsd iTunes Store account type init + auth tracing + AppleAccount sign-out/renewal guards
     if (g_is_accountsd) {
@@ -7728,11 +7943,15 @@ static void auth_compat_init(void) {
       "Preferences", "Setup", "PurpleBuddy", "cloudd", "apsd", "ind",
       "identityservicesd", "familycircled", "AuthenticationServicesAgent",
       "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
+      "StoreKitUIService", "StoreKitUISceneService",
+      "AMSUIAuthenticationViewService", "AMSEngagementViewService",
   };
   static const char* const kStoreProcs[] = {
       "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
       "storekitd", "jetpackassetd", "MobileStore", "Weather", "weatherd",
       "WeatherWidget", "Stocks", "Music", "accountsd",
+      "StoreKitUIService", "StoreKitUISceneService",
+      "AMSUIAuthenticationViewService", "AMSEngagementViewService", "AppStoreUIService",
   };
 
   g_is_auth_proc = name_in(g_proc, kAuthProcs, sizeof(kAuthProcs) / sizeof(kAuthProcs[0]));
@@ -7750,7 +7969,11 @@ static void auth_compat_init(void) {
   g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore ||
                       strcmp(g_proc, "AuthKitUIService") == 0 ||
                       strcmp(g_proc, "AuthenticationServicesUI") == 0 ||
-                      strcmp(g_proc, "AuthorizationPromptService") == 0;
+                      strcmp(g_proc, "AuthorizationPromptService") == 0 ||
+                      strcmp(g_proc, "StoreKitUIService") == 0 ||
+                      strcmp(g_proc, "StoreKitUISceneService") == 0 ||
+                      strcmp(g_proc, "AMSUIAuthenticationViewService") == 0 ||
+                      strcmp(g_proc, "AMSEngagementViewService") == 0;
   g_wants_aa_hooks = g_is_preferences || g_is_appleaccountd || g_is_accountsd ||
                      strcmp(g_proc, "ind") == 0 || strcmp(g_proc, "familycircled") == 0;
   g_wants_icloud_align = g_wants_aa_hooks || strcmp(g_proc, "cloudd") == 0;
