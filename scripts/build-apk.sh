@@ -182,6 +182,11 @@ if command -v go >/dev/null; then
 else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
 fi
+if [ -f "$O/lib/arm64-v8a/libidroidappleauth.so" ]; then
+  mkdir -p "$O/assets"
+  cat build/android/idroid-appleauth-NOTICES.txt >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+fi
 # The GPU host library statically links third-party components (jemalloc).
 if [ -f "$O/lib/arm64-v8a/libreims_vgpu.so" ]; then
   if [ ! -s build/gpu/host/LICENSES.txt ]; then

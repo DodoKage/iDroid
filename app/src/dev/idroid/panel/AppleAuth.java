@@ -8,12 +8,18 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /** The optional local Apple Account sign-in helper and its guest-side companion. */
 final class AppleAuth {
@@ -47,11 +53,21 @@ final class AppleAuth {
         return device != null && (device.ios() || device == Device.MAC);
     }
 
+    static boolean bundled(Context c, Device device) {
+        if (!supported(device) || !available(c)) return false;
+        String prefix = device == Device.MAC ? "appleauth-mac/" : "appleauth/";
+        try (InputStream ignored = c.getAssets().open(prefix + "idroid-apple-auth.dylib")) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     static boolean enabled(Context c, Device device) {
         if (!supported(device)) return false;
         return c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                 .getBoolean(ENABLED_PREFIX + device.model, false)
-                && binary(c).exists();
+                && bundled(c, device);
     }
 
     static boolean available(Context c) {
@@ -86,7 +102,7 @@ final class AppleAuth {
             try {
                 p = new ProcessBuilder(Pin.wrap(command))
                         .redirectErrorStream(true)
-                        .redirectOutput(new File(home, LOG_NAME))
+                        .redirectOutput(ProcessBuilder.Redirect.appendTo(new File(home, LOG_NAME)))
                         .start();
             } catch (IOException | SecurityException e) {
                 Log.w(TAG, "Cannot start Apple Account service", e);
@@ -98,7 +114,7 @@ final class AppleAuth {
             boolean ready = false;
             while (SystemClock.uptimeMillis() < deadline) {
                 if (!p.isAlive()) break;
-                if (healthy()) {
+                if (healthy(DEFAULT_PORT) && healthy(DEFAULT_NAC_PORT) && p.isAlive()) {
                     ready = true;
                     break;
                 }
@@ -127,9 +143,13 @@ final class AppleAuth {
 
     static boolean resetIdentity(Context c, File home) {
         synchronized (LOCK) {
+            if (home == null) return false;
             stopLocked();
+            return resetLocked(c, home);
         }
-        if (home == null) return false;
+    }
+
+    private static boolean resetLocked(Context c, File home) {
         File state = new File(home, STATE_DIR);
         if (!available(c)) {
             boolean ok = FirmwareInstall.deleteTree(state);
@@ -145,7 +165,7 @@ final class AppleAuth {
             Process p = new ProcessBuilder(Pin.wrap(executable.getPath(),
                     "--state-dir", state.getPath(), "--reset-identity"))
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, LOG_NAME))
+                    .redirectOutput(ProcessBuilder.Redirect.appendTo(new File(home, LOG_NAME)))
                     .start();
             if (!BootWait.exited(p, 10)) {
                 p.destroy();
@@ -166,21 +186,33 @@ final class AppleAuth {
         return new File(c.getApplicationInfo().nativeLibraryDir, BINARY);
     }
 
-    private static boolean healthy() {
-        HttpURLConnection connection = null;
-        try {
-            connection = (HttpURLConnection) new URL(
-                    "http://127.0.0.1:" + DEFAULT_PORT + "/health").openConnection();
-            connection.setConnectTimeout(150);
-            connection.setReadTimeout(150);
-            connection.setUseCaches(false);
-            connection.setRequestMethod("GET");
-            int status = connection.getResponseCode();
-            return status >= 200 && status < 300;
-        } catch (IOException | SecurityException ignored) {
+    // A direct loopback socket keeps this probe independent of HTTP proxies and
+    // redirects. Read only the bounded, connection-close response from our daemon.
+    private static boolean healthy(int port) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress("127.0.0.1", port), 150);
+            socket.setSoTimeout(150);
+            String request = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+            InputStream stream = socket.getInputStream();
+            byte[] buffer = new byte[4096];
+            int used = 0;
+            long deadline = SystemClock.uptimeMillis() + 300;
+            while (used < buffer.length) {
+                if (SystemClock.uptimeMillis() >= deadline) return false;
+                int n = stream.read(buffer, used, buffer.length - used);
+                if (n < 0) break;
+                used += n;
+            }
+            String reply = new String(buffer, 0, used, StandardCharsets.UTF_8);
+            int separator = reply.indexOf("\r\n\r\n");
+            if (used == buffer.length || !reply.startsWith("HTTP/1.1 200 ") || separator < 0)
+                return false;
+            JSONObject json = new JSONObject(reply.substring(separator + 4));
+            String key = port == DEFAULT_PORT ? "provisioned" : "session_ready";
+            return Boolean.TRUE.equals(json.opt("ok")) && json.opt(key) instanceof Boolean;
+        } catch (IOException | JSONException | SecurityException ignored) {
             return false;
-        } finally {
-            if (connection != null) connection.disconnect();
         }
     }
 

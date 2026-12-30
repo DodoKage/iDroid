@@ -114,6 +114,8 @@ jobs:
           scripts/build-hooks.sh
           scripts/build-daemon.sh
           scripts/build-appleauth-guest.sh
+          test -s build/guest-appleauth/idroid-apple-auth.dylib
+          test -s build/guest-appleauth/idroid-apple-auth-mac.dylib
       - name: CarPlay display encoder tests
         run: scripts/test-ftvc.sh
       - name: Metal bundles
@@ -190,15 +192,22 @@ jobs:
       - uses: actions/cache/restore@v6
         id: appleauth
         with:
-          path: build/android/idroid-appleauth
+          path: |
+            build/android/idroid-appleauth
+            build/android/idroid-appleauth-NOTICES.txt
           key: appleauth-${{ env.NDK_VERSION }}-${{ hashFiles('tools/appleauth/**', 'scripts/build-appleauth.sh', 'scripts/build-appleauth-guest.sh') }}
       - name: Apple Account helper
         if: steps.appleauth.outputs.cache-hit != 'true'
-        run: scripts/build-appleauth.sh android
+        run: |
+          scripts/build-appleauth.sh android
+          test -s build/android/idroid-appleauth
+          test -s build/android/idroid-appleauth-NOTICES.txt
       - uses: actions/cache/save@v6
         if: github.event_name != 'pull_request' && steps.appleauth.outputs.cache-hit != 'true'
         with:
-          path: build/android/idroid-appleauth
+          path: |
+            build/android/idroid-appleauth
+            build/android/idroid-appleauth-NOTICES.txt
           key: ${{ steps.appleauth.outputs.cache-primary-key }}
 
       - uses: actions/setup-go@v7
@@ -357,6 +366,10 @@ jobs:
             lib="native-clock-$side/idroid-stopwatch.dylib"
             unzip -p build/apk/idroid.apk "assets/$lib" | cmp - "build/guest-stopwatch/$lib"
           done
+          for suffix in "" "-mac"; do
+            unzip -p build/apk/idroid.apk "assets/appleauth$suffix/idroid-apple-auth.dylib" |
+              cmp - "build/guest-appleauth/idroid-apple-auth$suffix.dylib"
+          done
           unzip -l build/apk/idroid.apk > build/apk-contents.txt
           for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so libidroidappleauth.so; do
             grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
@@ -364,8 +377,7 @@ jobs:
           done
           for asset in assets/daemons/idroid-daemon assets/daemons-tv/idroid-daemon \
                        assets/hooks-ios/launchdhook-idroid.dylib assets/hooks-ios/SystemHook-idroid.dylib \
-                       assets/hooks-tvos/launchdhook-idroid.dylib assets/hooks-tvos/SystemHook-idroid.dylib \
-                       assets/appleauth/idroid-apple-auth.dylib assets/appleauth-mac/idroid-apple-auth.dylib; do
+                       assets/hooks-tvos/launchdhook-idroid.dylib assets/hooks-tvos/SystemHook-idroid.dylib; do
             grep -q "$asset\$" build/apk-contents.txt ||
               { echo "::error::APK has no $asset"; exit 1; }
           done

@@ -69,7 +69,9 @@ fetch_git() {
     if ! git -C "$directory" cat-file -e "$commit^{commit}" 2>/dev/null; then
         run_network git -C "$directory" fetch origin "$commit"
     fi
-    git -C "$directory" reset --hard "$commit" >/dev/null
+    if [ "$(git -C "$directory" rev-parse HEAD)" != "$commit" ]; then
+        git -C "$directory" checkout -q --detach "$commit"
+    fi
 }
 
 fetch_git https://github.com/apple-auth/apple-auth.git "$DEPS/apple-auth" "$APPLE_AUTH_COMMIT"
@@ -101,21 +103,16 @@ if [ ! -f "$DEPS/mbedtls/CMakeLists.txt" ]; then
     mv "$extract/mbedtls-3.6.2" "$DEPS/mbedtls"
     rmdir "$extract"
 fi
-if [ -d "$DEPS/mbedtls/.git" ]; then
-    # The release archive is the integrity source. Fetch the framework submodule required by
-    # Mbed TLS 3.6's CMake build when a git checkout is present in an existing work tree.
-    if [ ! -f "$DEPS/mbedtls/framework/CMakeLists.txt" ]; then
-        run_network git -C "$DEPS/mbedtls" submodule update --init --recursive
-    fi
-fi
-if [ ! -f "$DEPS/mbedtls/framework/CMakeLists.txt" ]; then
-    # The official source archive contains the framework as a gitlink. Materialize that pinned
-    # submodule beside it when the archive was used instead of a checkout.
-    fetch_git https://github.com/Mbed-TLS/mbedtls-framework.git \
-        "$DEPS/mbedtls-framework" 94599c0e3b5036e086446a51a3f79640f70f22f6
-    mkdir -p "$DEPS/mbedtls/framework"
-    cp -R "$DEPS/mbedtls-framework/." "$DEPS/mbedtls/framework/"
-fi
+# The verified release archive includes mbedtls-framework.
+write_notices() {
+    {
+        cat tools/appleauth/THIRD_PARTY_NOTICES
+        printf '\n== apple-auth\n'
+        cat "$DEPS/apple-auth/LICENSE"
+        printf '\n== Mbed TLS\n'
+        cat "$DEPS/mbedtls/LICENSE"
+    } > "$1/idroid-appleauth-NOTICES.txt"
+}
 
 build_mbedtls() {
     platform=$1
@@ -144,6 +141,7 @@ build_host() {
     ctest --test-dir "$build" --output-on-failure
     cp "$build/idroid-appleauth" "$output/idroid-appleauth"
     chmod 0755 "$output/idroid-appleauth"
+    write_notices "$output"
     echo "build-appleauth.sh: wrote $output/idroid-appleauth"
 }
 
@@ -156,12 +154,14 @@ build_android() {
     mkdir -p "$output"
     cmake -S "$ROOT/tools/appleauth" -B "$build" -G Ninja \
         -DAPPLEAUTH_DEPS="$DEPS" -DMbedTLS_DIR="$mbedtls_prefix/lib/cmake/MbedTLS" \
+        -DMbedTLS_INCLUDE_DIR="$mbedtls_prefix/include" \
         -DCMAKE_TOOLCHAIN_FILE="$toolchain" -DANDROID_ABI=arm64-v8a \
         -DANDROID_STL=c++_static -DANDROID_PLATFORM=android-29 -DCMAKE_BUILD_TYPE=Release \
         -DIDROID_APPLEAUTH_BUILD_TESTS=OFF
     cmake --build "$build" -j2
     cp "$build/idroid-appleauth" "$output/idroid-appleauth"
     chmod 0755 "$output/idroid-appleauth"
+    write_notices "$output"
     echo "build-appleauth.sh: wrote $output/idroid-appleauth"
 }
 

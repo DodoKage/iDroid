@@ -424,12 +424,12 @@
     <string name="settings_packages_downloading">正在下载 Irisin 和 Procursus 引导环境… %1$d%%</string>
     <string name="settings_packages_download_failed">无法下载 Irisin 和 Procursus 引导环境，Irisin 保持关闭。\n\n%1$s</string>
     <string name="settings_apple_auth">Apple 帐户登录</string>
-    <string name="settings_apple_auth_detail">下次启动时使用 iDroid 内置的本地 Anisette/NAC 兼容服务</string>
+    <string name="settings_apple_auth_detail">下次启动时使用本地 Anisette 服务</string>
     <string name="settings_apple_auth_confirm">启用 Apple 帐户登录？</string>
-    <string name="settings_apple_auth_warning">此操作会在下次启动时启动 iDroid 内置的本地 Anisette/NAC 兼容服务。服务仅留在本设备上，不会将 Apple 帐户凭据发送给 iDroid。</string>
+    <string name="settings_apple_auth_warning">此服务会连接 Apple 以预置此设备。此设备上的其他应用可能访问本地服务端口。需要设备资格验证的登录可能会失败。</string>
     <string name="settings_apple_auth_enable">启用</string>
     <string name="settings_apple_auth_reset">重置 Apple 帐户身份</string>
-    <string name="settings_apple_auth_reset_detail">清除 iDroid 登录服务使用的本地 Apple 帐户身份</string>
+    <string name="settings_apple_auth_reset_detail">清除 Apple 帐户登录使用的本地身份</string>
     <string name="settings_apple_auth_reset_confirm">重置 Apple 帐户身份？</string>
     <string name="settings_apple_auth_reset_warning">此操作会停止服务并清除本地身份。你需要重新登录。</string>
     <string name="settings_apple_auth_reset_action">重置身份</string>

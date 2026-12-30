@@ -402,8 +402,9 @@ std::vector<std::uint8_t> decode_chunked(std::vector<std::uint8_t> body) {
     std::vector<std::uint8_t> result;
     std::size_t cursor = 0;
     while (cursor < body.size()) {
+        constexpr std::string_view crlf = "\r\n";
         const auto line_end = std::search(body.begin() + static_cast<std::ptrdiff_t>(cursor), body.end(),
-                                          "\r\n", "\r\n" + 2);
+                                          crlf.begin(), crlf.end());
         if (line_end == body.end()) throw std::runtime_error("invalid chunked response");
         const std::string line(body.begin() + static_cast<std::ptrdiff_t>(cursor), line_end);
         std::size_t size = 0;

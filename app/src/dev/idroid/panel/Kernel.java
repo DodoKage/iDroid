@@ -427,7 +427,9 @@ final class Kernel {
             clockBoot.delete();
         }
         if (!safe && program.isEmpty() && AppleAuth.enabled(c, device)
-                && !extra.contains("--apple-auth")) {
+                && new File(root, "usr/libexec/idroid-apple-auth.dylib").canRead()
+                && !extra.contains("--apple-auth") && !extra.contains("--apple-auth-port")
+                && !extra.contains("--apple-auth-nac-port")) {
             AppleAuth.Launch appleAuth = AppleAuth.start(c, home, bootSerial);
             cmd.addAll(appleAuth.options);
         }
@@ -1603,7 +1605,7 @@ final class Kernel {
 
     /** `watch`: the processes in the watch's home, a companion's too. `others`: those of the other devices. */
     private static void killAll(boolean others, boolean watch) {
-        AppleAuth.stop();
+        if (others) AppleAuth.stop();
         long began = android.os.SystemClock.uptimeMillis();
         File[] entries = new File("/proc").listFiles();
         if (entries == null) return;
@@ -1611,7 +1613,6 @@ final class Kernel {
         int uid = android.os.Process.myUid();
         int mine = 0;
         java.util.List<Integer> hosts = new java.util.ArrayList<>();
-        java.util.List<Integer> appleAuth = new java.util.ArrayList<>();
         for (File e : entries) {
             int pid;
             try {
@@ -1636,10 +1637,9 @@ final class Kernel {
                 String exe = exePath(Os.readlink("/proc/" + pid + "/exe"));
                 if (exe.endsWith("/libikernel.so")) {
                     android.os.Process.killProcess(pid);
-                } else if (exe.endsWith("/" + Gpu.HOST)) {
+                } else if (exe.endsWith("/" + Gpu.HOST)
+                        || (others && exe.endsWith("/" + AppleAuth.BINARY))) {
                     hosts.add(pid);
-                } else if (exe.endsWith("/" + AppleAuth.BINARY)) {
-                    appleAuth.add(pid);
                 } else {
                     for (String program : Gpu.PROGRAMS)
                         if (exe.endsWith("/" + program)) android.os.Process.killProcess(pid);
@@ -1661,26 +1661,8 @@ final class Kernel {
                 // gone
             }
         }
-        for (int pid : appleAuth) {
-            try {
-                Os.kill(pid, android.system.OsConstants.SIGTERM);
-            } catch (ErrnoException x) {
-                // gone
-            }
-        }
         long deadline = android.os.SystemClock.uptimeMillis() + HOST_EXIT_MS;
         for (int pid : hosts) {
-            while (new File("/proc/" + pid).exists() && android.os.SystemClock.uptimeMillis() < deadline) {
-                try {
-                    Thread.sleep(50);
-                } catch (InterruptedException x) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
-            if (new File("/proc/" + pid).exists()) android.os.Process.killProcess(pid);
-        }
-        for (int pid : appleAuth) {
             while (new File("/proc/" + pid).exists() && android.os.SystemClock.uptimeMillis() < deadline) {
                 try {
                     Thread.sleep(50);

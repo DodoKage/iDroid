@@ -971,7 +971,7 @@ public final class SettingsActivity extends Activity {
                     "safe boot launch crash 安全启动 启动失败 崩溃", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
         }
-        if (AppleAuth.supported(current)) {
+        if (AppleAuth.bundled(this, current)) {
             indexSetting(R.string.settings_apple_auth,
                     "apple account apple id icloud anisette nac sign in 苹果账户 苹果账号 登录", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
@@ -1534,7 +1534,7 @@ public final class SettingsActivity extends Activity {
                         button.post(this::render);
                     });
         }
-        if (AppleAuth.supported(current)) {
+        if (AppleAuth.bundled(this, current)) {
             LinearLayout auth = group(null);
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
             String authKey = AppleAuth.ENABLED_PREFIX + current.model;
