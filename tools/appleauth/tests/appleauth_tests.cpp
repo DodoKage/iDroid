@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../appleauth.hpp"
+#include "../fairplay_service.hpp"
+#include "../store_service.hpp"
 #include "auth_protocol.h"
 
 #include <cstdlib>
 
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -34,7 +37,7 @@ class TestTransport final : public HttpTransport {
   public:
     TransportResponse request(const TransportRequest& request) override {
         requests.push_back(request);
-        return TransportResponse{503, request.url, {}, {}};
+        return TransportResponse{503, request.url, {}, {}, {}};
     }
     std::vector<TransportRequest> requests;
 };
@@ -49,6 +52,12 @@ std::filesystem::path temporary_directory() {
     return root;
 }
 
+bool is_upper_hex(std::string_view value) {
+    return !value.empty() && std::all_of(value.begin(), value.end(), [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
+    });
+}
+
 void test_base64() {
     const std::vector<std::uint8_t> input{'i', 'D', 'r', 'o', 'i', 'd'};
     const auto encoded = base64_encode(input);
@@ -58,24 +67,56 @@ void test_base64() {
     assert(!base64_decode("bad"));
 }
 
-void test_identity_persistence_and_serial() {
+void test_identity_persistence_and_migration() {
     const auto root = temporary_directory();
-    IdentityStore first(root, "SERIAL-1");
+    IdentityStore first(root, "LEGACY12CHAR");
     const auto identity = first.load_or_create();
     assert(identity.schema == 2);
-    assert(identity.serial_number == "SERIAL-1");
-    assert(identity.local_user_hash ==
-           base64_encode(std::vector<std::uint8_t>(identity.device_id.begin(),
-                                                   identity.device_id.end())));
+    assert(identity.serial_number.size() == 10);
+    assert(identity.serial_number ==
+           derive_nac_serial_number(identity.hardware_hash, identity.device_id));
+    assert(identity.local_user_hash.size() == 64 && is_upper_hex(identity.local_user_hash));
+    assert(identity.store_guid.size() == 12 && is_upper_hex(identity.store_guid));
     assert(std::filesystem::is_regular_file(root / "identity.json"));
-    IdentityStore second(root, "SERIAL-2");
-    const auto aligned = second.load_or_create();
-    assert(aligned.device_id == identity.device_id);
-    assert(aligned.serial_number == "SERIAL-2");
+
+    IdentityStore second(root, "IGNORED-SERIAL");
+    const auto reloaded = second.load_or_create();
+    assert(reloaded.device_id == identity.device_id);
+    assert(reloaded.serial_number == identity.serial_number);
+    assert(reloaded.local_user_hash == identity.local_user_hash);
+    assert(reloaded.store_guid == identity.store_guid);
     assert(!second.gsa_profile_valid());
+
+    // Simulate legacy identity.json (12-char serial + 48-char base64 LU + stale gsa_profile.bin)
+    {
+        std::ofstream out(root / "identity.json");
+        out << "{\n"
+            << "  \"schema\": 2,\n"
+            << "  \"device_id\": \"" << identity.device_id << "\",\n"
+            << "  \"local_user_hash\": \""
+            << base64_encode(std::vector<std::uint8_t>(identity.device_id.begin(),
+                                                       identity.device_id.end()))
+            << "\",\n"
+            << "  \"hardware_hash\": \"" << identity.hardware_hash << "\",\n"
+            << "  \"serial_number\": \"C92GFF0HXG13\",\n"
+            << "  \"client_info\": \"<iPhone15,2> <iPhone OS;27.2.1;24B156> <com.apple.AuthKit/1 (com.apple.akd/1.0)>\",\n"
+            << "  \"locale\": \"en_US\",\n"
+            << "  \"created_at\": 1700000000\n"
+            << "}\n";
+        std::ofstream(root / "gsa_profile.bin") << "stale-gsa-profile";
+    }
+    IdentityStore migrated_store(root);
+    const auto migrated = migrated_store.load_or_create();
+    assert(migrated.device_id == identity.device_id);
+    assert(migrated.serial_number == identity.serial_number);
+    assert(migrated.local_user_hash.size() == 64 && is_upper_hex(migrated.local_user_hash));
+    assert(migrated.store_guid.size() == 12 && is_upper_hex(migrated.store_guid));
+    assert(migrated.client_info.find("MacBookPro13,3") != std::string::npos);
+    assert(!std::filesystem::exists(root / "gsa_profile.bin"));
+
     std::ofstream(root / "md_1234.bin") << "stale";
     assert(std::filesystem::is_regular_file(root / "md_1234.bin"));
-    second.reset();
+    migrated_store.reset();
     assert(!std::filesystem::exists(root / "identity.json"));
     assert(!std::filesystem::exists(root / "md_1234.bin"));
     std::filesystem::remove_all(root);
@@ -85,6 +126,7 @@ void test_routes_and_reprovision() {
     const auto root = temporary_directory();
     DaemonConfig config;
     config.state_dir = root;
+    config.fairplay_port = 0;
     for (auto& delay : config.backoff.delays) delay = std::chrono::milliseconds(0);
     auto now = std::chrono::steady_clock::time_point{};
     config.monotonic_clock = [&] { return now; };
@@ -115,7 +157,9 @@ void test_routes_and_reprovision() {
     Daemon daemon(config);
     auto response = daemon.route({"GET", "/health", {}, {}}, false);
     assert(response.status == 200 && response.body.find("\"schema\"") == std::string::npos);
+    assert(response.body.find("\"store_guid\"") != std::string::npos);
     assert(idroid_auth_parse_success(response.body.data(), response.body.size()) == 0);
+
     response = daemon.route({"GET", "/", {}, {}}, false);
     assert(response.status == 503 && response.body.find("GSA provisioning unavailable") != std::string::npos);
     assert(idroid_auth_parse_success(response.body.data(), response.body.size()) < 0);
@@ -125,11 +169,33 @@ void test_routes_and_reprovision() {
     assert(transport->requests.front().headers.at("X-Apple-I-TimeZone") == "UTC");
     assert(transport->requests.front().headers.at("X-Apple-I-MD-LU") ==
            daemon.identity().local_user_hash);
+
     const std::string saved_device_id = daemon.identity().device_id;
     response = daemon.route({"GET", "/v1/store/headers?dsid=1234", {}, {}}, false);
     assert(response.status == 503 && !std::filesystem::exists(root / "md_1234.bin"));
+
+    response = daemon.route({"GET", "/md?dsid=1234", {}, {}}, false);
+    assert(response.status == 404);
+
+    response = daemon.route({"GET", "/v1/kbsync?dsid=123456", {}, {}}, false);
+    assert(response.status == 200 && response.body.find("kbsync") != std::string::npos);
+
     response = daemon.route({"POST", "/v1/store/kbsync", {}, {}}, false);
     assert(response.status == 200 && response.body.find("kbsync") != std::string::npos);
+
+    response = daemon.route({"GET", "/v1/configurator/status", {}, {}}, false);
+    assert(response.status == 200 && response.body.find("\"authenticated\":false") != std::string::npos);
+
+    // Config endpoint (storefront & auth_native_mode)
+    response = daemon.route({"GET", "/v1/config", {}, {}}, false);
+    assert(response.status == 200 && response.body.find("143465-19,29") != std::string::npos);
+    const std::string cfg_body = R"({"storefront":"143441-1,29","auth_native_mode":"mac-fast"})";
+    response = daemon.route({"POST", "/v1/config", {{"content-type", "application/json"}},
+                             std::vector<std::uint8_t>(cfg_body.begin(), cfg_body.end())}, false);
+    assert(response.status == 200);
+    response = daemon.route({"GET", "/v1/config", {}, {}}, false);
+    assert(response.status == 200 && response.body.find("143441-1,29") != std::string::npos);
+
     response = daemon.route({"POST", "/reprovision", {}, {}}, false);
     assert(response.status == 503 && response.body.find("GSA provisioning unavailable") != std::string::npos);
     assert(daemon.identity().device_id == saved_device_id);
@@ -142,9 +208,18 @@ void test_routes_and_reprovision() {
     now += std::chrono::seconds(61);
     response = daemon.route({"POST", "/reprovision", {}, {}}, false);
     assert(response.status == 503);
+
+    // Legacy JSON NAC sign mode (no content-type / application/json)
     response = daemon.route({"POST", "/absinthe-sign", {}, {'x'}}, true);
     assert(response.status == 200 && response.body ==
            R"({"ok":true,"signature":"eA==","session_info":"c2Vzcw=="})");
+
+    // Raw binary NAC sign mode (iauth auth_compat.mm sends application/octet-stream)
+    response = daemon.route({"POST", "/absinthe-sign",
+                             {{"content-type", "application/octet-stream"}}, {'a', 'b', 'c'}}, true);
+    assert(response.status == 200 && response.content_type == "application/octet-stream" &&
+           response.body == "abc");
+
     char* payload = nullptr;
     size_t length = 0;
     const uint8_t input[] = {0, 1, 255};
@@ -173,11 +248,49 @@ void test_routes_and_reprovision() {
     response = daemon.route({"POST", "/absinthe-sign", {{"content-type", "application/json"}},
                              std::vector<std::uint8_t>(empty_json.begin(), empty_json.end())}, true);
     assert(response.status == 200);
+    const std::string bad_json = R"({"data":"!"})";
     response = daemon.route({"POST", "/absinthe-sign", {{"content-type", "application/json"}},
-                            std::vector<std::uint8_t>{'{', '"', 'd', 'a', 't', 'a', '"', ':', '"',
-                                                       '!', '"', '}'}}
-                            , true);
+                             std::vector<std::uint8_t>(bad_json.begin(), bad_json.end())}, true);
     assert(response.status == 400);
+    std::filesystem::remove_all(root);
+}
+
+void test_fairplay_service() {
+    const auto root = temporary_directory();
+    auto transport = std::make_shared<TestTransport>();
+    Logger logger(root / "fp.log");
+    FairPlayService fp(root, 0, transport, logger, true);
+
+    auto r = fp.handle_request_for_test({"GET", "/health", {}, {}});
+    assert(r.status == 200 && r.body.find("\"ok\":true") != std::string::npos);
+
+    r = fp.handle_request_for_test({"GET", "/v1/fairplay/status", {}, {}});
+    assert(r.status == 200 && r.body.find("\"available\":false") != std::string::npos);
+
+    // CSRF protection rejects wrong content-type
+    const std::vector<std::uint8_t> cred16(16, 0x42);
+    r = fp.handle_request_for_test({"POST", "/v1/fairplay/import", {{"content-type", "text/plain"}}, cred16});
+    assert(r.status == 415);
+
+    // Import raw 16-byte credential
+    r = fp.handle_request_for_test({"POST", "/v1/fairplay/import?replace=1",
+                                    {{"content-type", "application/octet-stream"}}, cred16});
+    assert(r.status == 200 && r.body.find("\"kind\":\"credential\"") != std::string::npos);
+
+    r = fp.handle_request_for_test({"GET", "/v1/fairplay/status", {}, {}});
+    assert(r.status == 200 && r.body.find("\"available\":true") != std::string::npos);
+
+    // Verified hash query (unknown -> false)
+    r = fp.handle_request_for_test({"GET", "/v1/fairplay/verified?sha256=" + std::string(64, 'a'), {}, {}});
+    assert(r.status == 200 && r.body.find("\"verified\":false") != std::string::npos);
+
+    // Erase
+    r = fp.handle_request_for_test({"POST", "/v1/fairplay/erase",
+                                    {{"content-type", "application/json"}}, {'{', '}'}});
+    assert(r.status == 200 && r.body.find("\"ok\":true") != std::string::npos);
+    r = fp.handle_request_for_test({"GET", "/v1/fairplay/status", {}, {}});
+    assert(r.status == 200 && r.body.find("\"available\":false") != std::string::npos);
+
     std::filesystem::remove_all(root);
 }
 
@@ -185,6 +298,7 @@ void test_log_rotation() {
     const auto root = temporary_directory();
     DaemonConfig config;
     config.state_dir = root;
+    config.fairplay_port = 0;
     config.log_file = root / "log.txt";
     Daemon daemon(config);
     for (int i = 0; i < 60000; ++i) daemon.route({"GET", "/health", {}, {}}, false);
@@ -209,8 +323,9 @@ void test_apple_auth_core() {
 
 int main() {
     test_base64();
-    test_identity_persistence_and_serial();
+    test_identity_persistence_and_migration();
     test_routes_and_reprovision();
+    test_fairplay_service();
     test_log_rotation();
     test_apple_auth_core();
     return 0;

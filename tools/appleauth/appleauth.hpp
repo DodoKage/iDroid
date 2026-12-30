@@ -18,7 +18,7 @@
 
 namespace idroid::appleauth {
 
-inline constexpr std::string_view daemon_version = "1.0";
+inline constexpr std::string_view daemon_version = "2.0";
 inline constexpr std::size_t maximum_http_body = 4 * 1024 * 1024;
 
 struct Identity {
@@ -26,6 +26,7 @@ struct Identity {
     std::string device_id;
     std::string local_user_hash;
     std::string hardware_hash;
+    std::string store_guid;
     std::string routing_info;
     std::string serial_number;
     std::string client_info;
@@ -48,27 +49,43 @@ struct HttpResponse {
     std::map<std::string, std::string> headers;
 };
 
-// Wire transport used for Apple services. Implementations must preserve response status and
-// headers so callers can process plist bodies, redirects, and range requests without logging
-// credentials or tokens.
 struct TransportRequest {
     std::string method;
     std::string url;
     std::map<std::string, std::string> headers;
     std::vector<std::uint8_t> body;
+    bool follow_redirects = true;
 };
 
 struct TransportResponse {
     int status = 0;
     std::string final_url;
     std::map<std::string, std::string> headers;
+    std::vector<std::string> set_cookies;
     std::vector<std::uint8_t> body;
+};
+
+struct DownloadCallbacks {
+    std::function<void(std::uint64_t received, std::uint64_t total)> on_progress;
+    std::function<bool()> is_cancelled;
+};
+
+struct DownloadResult {
+    int status = 0;
+    std::uint64_t bytes = 0;
+    std::string error;
+    bool retryable = false;
 };
 
 class HttpTransport {
   public:
     virtual ~HttpTransport() = default;
     virtual TransportResponse request(const TransportRequest& request) = 0;
+    virtual DownloadResult download_to_file(const std::string& url,
+                                            const std::map<std::string, std::string>& headers,
+                                            const std::filesystem::path& output_path,
+                                            const DownloadCallbacks& callbacks,
+                                            bool allow_insecure_url = false);
 };
 
 struct NacResult {
@@ -87,6 +104,7 @@ std::string json_string(std::string_view value);
 std::string json_bool(bool value);
 std::string base64_encode(std::vector<std::uint8_t> value);
 std::optional<std::vector<std::uint8_t>> base64_decode(std::string_view value);
+std::string derive_nac_serial_number(std::string_view hardware_hex, std::string_view device_id);
 
 class Logger {
   public:
@@ -141,6 +159,8 @@ struct DaemonConfig {
     std::filesystem::path state_dir;
     std::uint16_t port = 6969;
     std::uint16_t nac_port = 19836;
+    std::uint16_t fairplay_port = 6968;
+    bool allow_insecure_url = false;
     std::string serial;
     std::filesystem::path log_file;
     std::filesystem::path ca_bundle;
@@ -157,6 +177,9 @@ std::shared_ptr<NacSigner> make_iosstore_nac_signer(std::shared_ptr<HttpTranspor
                                                     std::string hardware_hex,
                                                     std::filesystem::path state_dir);
 
+class StoreService;
+class FairPlayService;
+
 class Daemon {
   public:
     explicit Daemon(DaemonConfig config);
@@ -166,6 +189,7 @@ class Daemon {
 
     void reset_identity();
     HttpResponse route(const HttpRequest& request, bool nac_listener = false);
+    HttpResponse route_fairplay(const HttpRequest& request);
     int serve();
     void stop() noexcept;
     const Identity& identity() const noexcept;
@@ -176,7 +200,7 @@ class Daemon {
     HttpResponse route_anisette(const HttpRequest& request);
     HttpResponse route_nac(const HttpRequest& request);
     HttpResponse health_response(bool nac_listener) const;
-    HttpResponse root_response();
+    HttpResponse root_response(bool force_reprovision = false);
     HttpResponse reprovision_response();
     HttpResponse store_headers_response(std::string_view query);
     HttpResponse kbsync_response(std::string_view body);
@@ -197,6 +221,8 @@ class Daemon {
     DaemonConfig config_;
     IdentityStore store_;
     Logger logger_;
+    std::unique_ptr<StoreService> store_service_;
+    std::unique_ptr<FairPlayService> fairplay_service_;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> nac_ready_{false};
     std::atomic<bool> session_ready_{false};

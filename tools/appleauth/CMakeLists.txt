@@ -31,11 +31,14 @@ if(APPLEAUTH_UNICORN_BUILD_DIR AND
     set(HAS_UNICORN ON)
 endif()
 
-set(HAS_IOSSTORE OFF)
 set(IOSSTORE_CPP "${APPLEAUTH_DEPS}/iOSStore/app/src/main/cpp")
-if(HAS_UNICORN AND EXISTS "${IOSSTORE_CPP}/sap/sap_machine.cpp")
-    set(HAS_IOSSTORE ON)
-    add_library(idroid-iosstore-nac STATIC
+set(HAS_IOSSTORE_CORE OFF)
+set(HAS_IOSSTORE OFF)
+set(HAS_FAIRPLAY OFF)
+
+if(EXISTS "${IOSSTORE_CPP}/core/plist.cpp")
+    set(HAS_IOSSTORE_CORE ON)
+    add_library(idroid-iosstore-core STATIC
         "${IOSSTORE_CPP}/core/bytes.cpp"
         "${IOSSTORE_CPP}/core/compress.cpp"
         "${IOSSTORE_CPP}/core/crypto.cpp"
@@ -56,6 +59,31 @@ if(HAS_UNICORN AND EXISTS "${IOSSTORE_CPP}/sap/sap_machine.cpp")
         "${IOSSTORE_CPP}/core/timeutil.cpp"
         "${IOSSTORE_CPP}/core/url.cpp"
         "${IOSSTORE_CPP}/core/zip.cpp"
+    )
+    target_include_directories(idroid-iosstore-core PUBLIC "${IOSSTORE_CPP}")
+    target_link_libraries(idroid-iosstore-core PUBLIC MbedTLS::mbedtls ZLIB::ZLIB m)
+    target_compile_options(idroid-iosstore-core PRIVATE
+        -include memory -Wno-unused-parameter -Wno-missing-field-initializers
+    )
+endif()
+
+if(HAS_IOSSTORE_CORE AND EXISTS "${IOSSTORE_CPP}/fairplay/fairplay_ipa.cpp")
+    set(HAS_FAIRPLAY ON)
+    file(GLOB IOSSTORE_FAIRPLAY_SRCS CONFIGURE_DEPENDS
+        "${IOSSTORE_CPP}/fairplay/*.cpp"
+        "${IOSSTORE_CPP}/fairplay/current/*.cpp"
+    )
+    add_library(idroid-iosstore-fairplay STATIC ${IOSSTORE_FAIRPLAY_SRCS})
+    target_include_directories(idroid-iosstore-fairplay PUBLIC "${IOSSTORE_CPP}")
+    target_link_libraries(idroid-iosstore-fairplay PUBLIC idroid-iosstore-core)
+    target_compile_options(idroid-iosstore-fairplay PRIVATE
+        -include memory -Wno-unused-parameter -Wno-missing-field-initializers
+    )
+endif()
+
+if(HAS_IOSSTORE_CORE AND HAS_UNICORN AND EXISTS "${IOSSTORE_CPP}/sap/sap_machine.cpp")
+    set(HAS_IOSSTORE ON)
+    add_library(idroid-iosstore-nac STATIC
         "${IOSSTORE_CPP}/emu/unicorn_engine.cpp"
         "${IOSSTORE_CPP}/assets/apfs.cpp"
         "${IOSSTORE_CPP}/assets/decmpfs.cpp"
@@ -81,12 +109,10 @@ if(HAS_UNICORN AND EXISTS "${IOSSTORE_CPP}/sap/sap_machine.cpp")
         "${APPLEAUTH_DEPS}/unicorn/include"
     )
     target_link_libraries(idroid-iosstore-nac PUBLIC
-        MbedTLS::mbedtls
-        ZLIB::ZLIB
+        idroid-iosstore-core
         "${APPLEAUTH_UNICORN_BUILD_DIR}/libunicorn-static.a"
         "${APPLEAUTH_UNICORN_BUILD_DIR}/libaarch64-softmmu.a"
         "${APPLEAUTH_UNICORN_BUILD_DIR}/libunicorn-common.a"
-        m
     )
     target_compile_options(idroid-iosstore-nac PRIVATE
         -include memory -Wno-unused-parameter -Wno-missing-field-initializers
@@ -97,11 +123,25 @@ add_library(idroid-appleauth-core STATIC
     appleauth.cpp
     iosstore_adapter.cpp
     iosstore_nac.cpp
+    store_service.cpp
+    fairplay_service.cpp
 )
 target_include_directories(idroid-appleauth-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(idroid-appleauth-core PUBLIC Threads::Threads apple_auth::core MbedTLS::mbedtls)
+target_link_libraries(idroid-appleauth-core PUBLIC
+    Threads::Threads
+    apple_auth::core
+    MbedTLS::mbedtls
+    ZLIB::ZLIB
+)
 target_compile_options(idroid-appleauth-core PRIVATE -Wall -Wextra -Wpedantic)
 
+if(HAS_IOSSTORE_CORE)
+    target_link_libraries(idroid-appleauth-core PUBLIC idroid-iosstore-core)
+endif()
+if(HAS_FAIRPLAY)
+    target_link_libraries(idroid-appleauth-core PUBLIC idroid-iosstore-fairplay)
+    target_compile_definitions(idroid-appleauth-core PUBLIC IDROID_APPLEAUTH_HAS_FAIRPLAY=1)
+endif()
 if(HAS_UNICORN)
     target_compile_definitions(idroid-appleauth-core PUBLIC IDROID_APPLEAUTH_HAS_UNICORN=1)
 endif()

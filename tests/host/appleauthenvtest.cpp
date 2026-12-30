@@ -116,6 +116,7 @@ static void reset_options() {
   idroid::proc::g_apple_auth_enabled = false;
   idroid::proc::g_apple_auth_port = idroid::apple_auth::kDefaultPort;
   idroid::proc::g_apple_auth_nac_port = idroid::apple_auth::kDefaultNacPort;
+  idroid::proc::g_apple_auth_fairplay_port = idroid::apple_auth::kDefaultFairplayPort;
   idroid::g_log_only[0] = 0;
   g_is_ios = true;
   g_is_mac = false;
@@ -141,6 +142,7 @@ int main() {
   static constexpr char kCustomDylib[] = "DYLD_INSERT_LIBRARIES=/usr/local/lib/custom.dylib";
   static constexpr char kAuthPort[] = "IDROID_APPLE_AUTH_PORT=6969";
   static constexpr char kNacPort[] = "IDROID_APPLE_NAC_PORT=19836";
+  static constexpr char kFairplayPort[] = "IDROID_APPLE_FAIRPLAY_PORT=6968";
 
   check("default port", idroid::apple_auth::kDefaultPort == 6969);
   check("default NAC port", idroid::apple_auth::kDefaultNacPort == 19836);
@@ -187,14 +189,15 @@ int main() {
       "PurpleBuddy",   "cloudd",            "apsd",            "ind",
       "identityservicesd", "familycircled", "AppStore",        "appstored",
       "amsaccountsd",  "itunesstored",      "amsengagementd",  "storekitd",
-      "jetpackassetd", "AuthenticationServicesAgent",
+      "jetpackassetd", "MobileStore", "Weather", "weatherd", "WeatherWidget", "Stocks", "Music", "installd",
+      "AuthenticationServicesAgent",
   };
   for (const char* name : kAllowlisted) {
     char path[idroid::path::kMax];
     snprintf(path, sizeof path, "/usr/libexec/%s", name);
     n = idroid::proc::guest_env(path, env);
     check(name, count_prefix(env, n, "DYLD_INSERT_LIBRARIES=") == 1 && has_env(env, n, kAuthDylib) &&
-                  has_env(env, n, kAuthPort) && has_env(env, n, kNacPort));
+                  has_env(env, n, kAuthPort) && has_env(env, n, kNacPort) && has_env(env, n, kFairplayPort));
   }
 
   static constexpr const char* kNever[] = {

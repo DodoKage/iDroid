@@ -95,6 +95,7 @@ bool g_tweaks_enabled = false;
 bool g_apple_auth_enabled = false;
 uint16_t g_apple_auth_port = apple_auth::kDefaultPort;
 uint16_t g_apple_auth_nac_port = apple_auth::kDefaultNacPort;
+uint16_t g_apple_auth_fairplay_port = apple_auth::kDefaultFairplayPort;
 const char* g_panel_env = nullptr;
 namespace {
 
@@ -679,15 +680,18 @@ int guest_env(const char* gpath, const char** out) {
       bool has_insert = false;
       bool has_port = false;
       bool has_nac_port = false;
+      bool has_fairplay_port = false;
       for (int i = 0; i < n; ++i) {
         const std::string_view value(out[i]);
         has_insert |= value.starts_with("DYLD_INSERT_LIBRARIES=");
         has_port |= value.starts_with("IDROID_APPLE_AUTH_PORT=");
         has_nac_port |= value.starts_with("IDROID_APPLE_NAC_PORT=");
+        has_fairplay_port |= value.starts_with("IDROID_APPLE_FAIRPLAY_PORT=");
       }
       if (!has_insert) out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-apple-auth.dylib";
       static thread_local char port[32];
       static thread_local char nac_port[32];
+      static thread_local char fairplay_port[40];
       if (!has_port) {
         snprintf(port, sizeof port, "IDROID_APPLE_AUTH_PORT=%u", static_cast<unsigned>(g_apple_auth_port));
         out[n++] = port;
@@ -695,6 +699,11 @@ int guest_env(const char* gpath, const char** out) {
       if (!has_nac_port) {
         snprintf(nac_port, sizeof nac_port, "IDROID_APPLE_NAC_PORT=%u", static_cast<unsigned>(g_apple_auth_nac_port));
         out[n++] = nac_port;
+      }
+      if (!has_fairplay_port) {
+        snprintf(fairplay_port, sizeof fairplay_port, "IDROID_APPLE_FAIRPLAY_PORT=%u",
+                 static_cast<unsigned>(g_apple_auth_fairplay_port));
+        out[n++] = fairplay_port;
       }
     }
   }

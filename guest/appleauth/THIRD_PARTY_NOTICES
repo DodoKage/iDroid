@@ -1,10 +1,9 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 
-Third-party architecture reference
-===============================
+Third-party code and architecture notice
+========================================
 
-The runtime compatibility design was informed by the public architecture of
-`tiann/iauth` (https://github.com/tiann/iauth), distributed under the GNU GPL
-version 3 or later.  The iDroid implementation in this directory is an
-independent clean-room implementation and contains no copied iauth source,
-Apple private headers, firmware code, or binary assets.
+`apple_auth_compat.mm` and `interpose_hooks.mm` are adapted from `tiann/iauth`
+(https://github.com/tiann/iauth), distributed under the GNU General Public
+License v3.0 or later (GPL-3.0-or-later), modified for jailbreak-free native
+DYLD_INTERPOSE injection and loopback configuration in iDroid.

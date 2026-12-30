@@ -17,8 +17,9 @@ using idroid::appleauth::DaemonConfig;
 
 void usage(const char* program) {
     std::cerr << "usage: " << program
-              << " [--state-dir DIR] [--port N] [--nac-port N] [--serial SERIAL]"
-                 " [--log-file PATH] [--ca-bundle PATH] [--backoff-ms A,B,C,D,E] [--reset-identity]\n";
+              << " [--state-dir DIR] [--port N] [--nac-port N] [--fairplay-port N]"
+                 " [--serial SERIAL] [--log-file PATH] [--ca-bundle PATH]"
+                 " [--backoff-ms A,B,C,D,E] [--allow-insecure-url] [--reset-identity]\n";
 }
 
 std::uint16_t parse_port(std::string_view text) {
@@ -76,6 +77,8 @@ int main(int argc, char** argv) {
                 config.port = parse_port(next(argument));
             } else if (argument == "--nac-port") {
                 config.nac_port = parse_port(next(argument));
+            } else if (argument == "--fairplay-port") {
+                config.fairplay_port = parse_port(next(argument));
             } else if (argument == "--serial") {
                 config.serial = next(argument);
             } else if (argument == "--log-file") {
@@ -84,6 +87,8 @@ int main(int argc, char** argv) {
                 config.ca_bundle = next(argument);
             } else if (argument == "--backoff-ms") {
                 parse_backoff(next(argument), config);
+            } else if (argument == "--allow-insecure-url") {
+                config.allow_insecure_url = true;
             } else if (argument == "--reset-identity") {
                 reset = true;
             } else if (argument == "--help" || argument == "-h") {

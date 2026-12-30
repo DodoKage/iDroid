@@ -11,6 +11,7 @@ namespace idroid::apple_auth {
 
 inline constexpr uint16_t kDefaultPort = 6969;
 inline constexpr uint16_t kDefaultNacPort = 19836;
+inline constexpr uint16_t kDefaultFairplayPort = 6968;
 inline constexpr char kGuestDylibPath[] = "/usr/libexec/idroid-apple-auth.dylib";
 
 inline bool should_inject(const char* gpath) {
@@ -32,7 +33,9 @@ inline bool should_inject(const char* gpath) {
       "PurpleBuddy",   "cloudd",            "apsd",            "ind",
       "identityservicesd", "familycircled", "AppStore",        "appstored",
       "amsaccountsd",  "itunesstored",      "amsengagementd",  "storekitd",
-      "jetpackassetd", "AuthenticationServicesAgent", "AuthKitUIService",
+      "jetpackassetd", "MobileStore",       "Weather",         "weatherd",
+      "WeatherWidget", "Stocks",            "Music",           "installd",
+      "AuthenticationServicesAgent", "AuthKitUIService",
       "AuthenticationServicesUI", "AuthorizationPromptService",
   };
   for (const char* name : kAllow)

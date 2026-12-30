@@ -30,6 +30,7 @@ bool g_tweaks_enabled = false;
 bool g_apple_auth_enabled = true;
 uint16_t g_apple_auth_port = 12345;
 uint16_t g_apple_auth_nac_port = 23456;
+uint16_t g_apple_auth_fairplay_port = 6968;
 bool safe_mode_active() { return false; }
 static Cred caller{};
 static Info target{};
@@ -394,6 +395,7 @@ static void test_integer_sysctls() {
       {"kern.idroid.apple_auth", 1},
       {"kern.idroid.apple_auth_port", 12345},
       {"kern.idroid.apple_auth_nac_port", 23456},
+      {"kern.idroid.apple_auth_fairplay_port", 6968},
       {"hw.optional.AdvSIMD", 1},
       {"hw.optional.AdvSIMD_HPFPCvt", hwcap(HWCAP_ASIMDHP)},
       {"hw.optional.arm.FEAT_FP", 1},

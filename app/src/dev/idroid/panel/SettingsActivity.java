@@ -98,6 +98,10 @@ public final class SettingsActivity extends Activity {
     private final BootDiagnostics diagnostics = new BootDiagnostics();
     private Dialogs.Modal crashes;
     private static final int REQUEST_LAN = 37;
+    private static final int REQUEST_FAIRPLAY_IMPORT = 38;
+    private AppleAuth.Status appleAuthStatus;
+    private String appleAuthStatusModel;
+    private boolean appleAuthProbing;
     private static final String LAN = android.Manifest.permission.ACCESS_LOCAL_NETWORK;
     private TextView lanDetail, locationDetail, batteryDetail;
     private DisplayManager displayManager;
@@ -336,6 +340,9 @@ public final class SettingsActivity extends Activity {
         super.onActivityResult(request, result, data);
         InstallActivity.picked(this, request, result, data);
         AndroidFolder.picked(this, request, result, data);
+        if (request == REQUEST_FAIRPLAY_IMPORT && result == RESULT_OK && data != null && data.getData() != null) {
+            importFairPlayUri(data.getData());
+        }
     }
 
     @Override
@@ -908,6 +915,12 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.settings_apple_auth) summaryRes = R.string.settings_apple_auth_detail;
         else if (titleRes == R.string.settings_apple_auth_reset)
             summaryRes = R.string.settings_apple_auth_reset_detail;
+        else if (titleRes == R.string.settings_apple_auth_configurator)
+            summaryRes = R.string.settings_apple_auth_configurator_signed_out;
+        else if (titleRes == R.string.settings_apple_auth_fairplay)
+            summaryRes = R.string.settings_apple_auth_fairplay_none;
+        else if (titleRes == R.string.settings_apple_auth_storefront)
+            summaryRes = R.string.settings_apple_auth_storefront;
         else if (titleRes == R.string.settings_mac_keyboard_button)
             summaryRes = R.string.settings_mac_keyboard_button_detail;
         else if (titleRes == R.string.settings_mac_top_handle)
@@ -977,6 +990,15 @@ public final class SettingsActivity extends Activity {
                     R.drawable.ic_ui_home_device, grey);
             indexSetting(R.string.settings_apple_auth_reset,
                     "apple account apple id identity reset clear icloud 苹果账户 苹果账号 身份 重置 清除", Page.DEVICE,
+                    R.drawable.ic_ui_home_device, grey);
+            indexSetting(R.string.settings_apple_auth_configurator,
+                    "apple configurator app store iphone only apps 仅限 iphone 商店 下载", Page.DEVICE,
+                    R.drawable.ic_ui_home_device, grey);
+            indexSetting(R.string.settings_apple_auth_fairplay,
+                    "fairplay fpauth decrypt ipa authorization 解密 脱壳 授权 导入", Page.DEVICE,
+                    R.drawable.ic_ui_home_device, grey);
+            indexSetting(R.string.settings_apple_auth_storefront,
+                    "storefront region country app store 商店 地区 国家", Page.DEVICE,
                     R.drawable.ic_ui_home_device, grey);
         }
         indexSetting(R.string.settings_serial,
@@ -1556,6 +1578,43 @@ public final class SettingsActivity extends Activity {
                                     render();
                                 }).show();
                     });
+            if (authOn) {
+                boolean haveStatus = appleAuthStatus != null && current.model.equals(appleAuthStatusModel);
+                if (!haveStatus && !appleAuthProbing) {
+                    probeAppleAuthAsync(current);
+                }
+                AppleAuth.Status st = haveStatus ? appleAuthStatus : null;
+                String statusDetail;
+                if (st == null) {
+                    statusDetail = getString(R.string.settings_apple_auth_status_loading);
+                } else if (!st.running) {
+                    statusDetail = getString(R.string.settings_apple_auth_status_stopped);
+                } else {
+                    String ready = getString(R.string.settings_apple_auth_state_ready);
+                    String none = getString(R.string.settings_apple_auth_state_none);
+                    statusDetail = getString(R.string.settings_apple_auth_status_summary,
+                            st.serialNumber.isEmpty() ? "-" : st.serialNumber,
+                            st.provisioned ? ready : none,
+                            st.configuratorAuthenticated ? ready : none,
+                            st.fairplayAvailable ? ready : none);
+                }
+                row(auth, getString(R.string.settings_apple_auth_status), statusDetail,
+                        v -> probeAppleAuthAsync(current));
+                String cfgDetail = getString(st != null && st.configuratorAuthenticated
+                        ? R.string.settings_apple_auth_configurator_signed_in
+                        : R.string.settings_apple_auth_configurator_signed_out);
+                row(auth, getString(R.string.settings_apple_auth_configurator), cfgDetail,
+                        v -> showConfiguratorActions(current, st));
+                String fpDetail = getString(st != null && st.fairplayAvailable
+                        ? R.string.settings_apple_auth_fairplay_ready
+                        : R.string.settings_apple_auth_fairplay_none);
+                row(auth, getString(R.string.settings_apple_auth_fairplay), fpDetail,
+                        v -> showFairPlayActions(current, st));
+                String curSf = st != null ? st.storefront : AppleAuth.DEFAULT_STOREFRONT;
+                row(auth, getString(R.string.settings_apple_auth_storefront),
+                        getString(R.string.settings_apple_auth_storefront_detail, storefrontLabel(curSf)),
+                        v -> chooseStorefront(current));
+            }
             row(auth, getString(R.string.settings_apple_auth_reset),
                     getString(R.string.settings_apple_auth_reset_detail),
                     v -> confirmResetAppleAuth(current));
@@ -3883,6 +3942,286 @@ public final class SettingsActivity extends Activity {
                         android.widget.Toast.LENGTH_LONG).show();
             });
         }, "reset-apple-auth-identity").start();
+    }
+
+    private void probeAppleAuthAsync(Device current) {
+        if (appleAuthProbing) return;
+        appleAuthProbing = true;
+        final android.content.Context app = getApplicationContext();
+        final String model = current.model;
+        final java.io.File home = current.home(app);
+        new Thread(() -> {
+            AppleAuth.Status st = AppleAuth.fetchStatus(home);
+            runOnUiThread(() -> {
+                appleAuthProbing = false;
+                if (isFinishing() || isDestroyed()) return;
+                appleAuthStatus = st;
+                appleAuthStatusModel = model;
+                if (model.equals(Device.current(this).model) && page == Page.DEVICE) {
+                    render();
+                }
+            });
+        }, "probe-apple-auth").start();
+    }
+
+    private android.widget.EditText makeDialogInput(String hint, int inputType) {
+        android.widget.EditText edit = new android.widget.EditText(this);
+        edit.setSingleLine(true);
+        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        edit.setTextColor(WHITE);
+        edit.setHintTextColor(GREY);
+        edit.setHint(hint);
+        edit.setInputType(inputType);
+        final int accent = ui.accent;
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(ThemePrefs.inputFill(this));
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(Math.max(1, dp(1)), ui.line);
+        edit.setBackground(bg);
+        edit.setOnFocusChangeListener((v, focused) -> bg.setStroke(
+                Math.max(1, dp(1)), focused ? accent : ui.line));
+        edit.setPadding(dp(12), dp(8), dp(12), dp(8));
+        return edit;
+    }
+
+    private void showConfiguratorActions(Device current, AppleAuth.Status st) {
+        if (st == null || !st.running) {
+            android.widget.Toast.makeText(this, R.string.settings_apple_auth_need_running,
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (st.configuratorAuthenticated) {
+            CharSequence[] items = new CharSequence[] {
+                    getString(R.string.settings_apple_auth_configurator_sign_in),
+                    getString(R.string.settings_apple_auth_configurator_sign_out),
+            };
+            Dialogs.builder(this)
+                    .setTitle(R.string.settings_apple_auth_configurator)
+                    .setItems(items, (dialog, which) -> {
+                        if (which == 0) {
+                            showConfiguratorSignInDialog(current, "", "", false);
+                        } else {
+                            new Thread(() -> {
+                                AppleAuth.Result r = AppleAuth.configuratorErase();
+                                runOnUiThread(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    android.widget.Toast.makeText(this,
+                                            r.ok ? getString(R.string.settings_apple_auth_configurator_erased)
+                                                    : getString(R.string.settings_apple_auth_configurator_failed, r.message),
+                                            android.widget.Toast.LENGTH_LONG).show();
+                                    appleAuthStatus = null;
+                                    probeAppleAuthAsync(current);
+                                });
+                            }, "cfg-erase").start();
+                        }
+                    }).show();
+        } else {
+            showConfiguratorSignInDialog(current, "", "", false);
+        }
+    }
+
+    private void showConfiguratorSignInDialog(Device current, String prefillEmail,
+                                              String prefillPassword, boolean twoFactorStep) {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(10);
+
+        android.widget.EditText emailInput = makeDialogInput(
+                getString(R.string.settings_apple_auth_configurator_email_hint),
+                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        emailInput.setText(prefillEmail);
+        android.widget.EditText passInput = makeDialogInput(
+                getString(R.string.settings_apple_auth_configurator_password_hint),
+                android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passInput.setText(prefillPassword);
+        android.widget.EditText codeInput = makeDialogInput(
+                getString(R.string.settings_apple_auth_configurator_code_hint),
+                android.text.InputType.TYPE_CLASS_NUMBER);
+
+        if (!twoFactorStep) {
+            content.addView(emailInput, lp);
+            content.addView(passInput, lp);
+        }
+        content.addView(codeInput, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        Dialogs.Builder b = Dialogs.builder(this)
+                .setTitle(twoFactorStep ? R.string.settings_apple_auth_configurator_2fa_title
+                        : R.string.settings_apple_auth_configurator)
+                .setView(content)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.settings_apple_auth_configurator_sign_in, (dialog, which) -> {
+                    String em = twoFactorStep ? prefillEmail : emailInput.getText().toString().trim();
+                    String pw = twoFactorStep ? prefillPassword : passInput.getText().toString();
+                    String cd = codeInput.getText().toString().trim();
+                    submitConfiguratorAuth(current, em, pw, cd);
+                });
+        if (twoFactorStep) {
+            b.setMessage(R.string.settings_apple_auth_configurator_2fa_message);
+        }
+        b.show();
+    }
+
+    private void submitConfiguratorAuth(Device current, String email, String password, String code) {
+        Dialogs.Modal progress = Dialogs.builder(this)
+                .setTitle(R.string.settings_apple_auth_configurator)
+                .setMessage(R.string.settings_apple_auth_configurator_signing_in)
+                .setCancelable(false)
+                .show();
+        new Thread(() -> {
+            AppleAuth.Result r = AppleAuth.configuratorAuth(email, password, code);
+            runOnUiThread(() -> {
+                if (progress != null) progress.dismiss();
+                if (isFinishing() || isDestroyed()) return;
+                if (r.ok) {
+                    android.widget.Toast.makeText(this, R.string.settings_apple_auth_configurator_ok,
+                            android.widget.Toast.LENGTH_LONG).show();
+                    appleAuthStatus = null;
+                    probeAppleAuthAsync(current);
+                } else if (r.needs2fa) {
+                    showConfiguratorSignInDialog(current, email, password, true);
+                } else {
+                    String msg = r.message.isEmpty() ? getString(R.string.settings_apple_auth_need_running) : r.message;
+                    android.widget.Toast.makeText(this,
+                            getString(R.string.settings_apple_auth_configurator_failed, msg),
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "cfg-auth").start();
+    }
+
+    private void showFairPlayActions(Device current, AppleAuth.Status st) {
+        if (st == null || !st.running) {
+            android.widget.Toast.makeText(this, R.string.settings_apple_auth_need_running,
+                    android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (st.fairplayAvailable) {
+            CharSequence[] items = new CharSequence[] {
+                    getString(R.string.settings_apple_auth_fairplay_import),
+                    getString(R.string.settings_apple_auth_fairplay_clear),
+            };
+            Dialogs.builder(this)
+                    .setTitle(R.string.settings_apple_auth_fairplay)
+                    .setItems(items, (dialog, which) -> {
+                        if (which == 0) {
+                            launchFairPlayPicker();
+                        } else {
+                            new Thread(() -> {
+                                AppleAuth.Result r = AppleAuth.eraseFairPlay();
+                                runOnUiThread(() -> {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    android.widget.Toast.makeText(this,
+                                            r.ok ? getString(R.string.settings_apple_auth_fairplay_cleared)
+                                                    : getString(R.string.settings_apple_auth_fairplay_failed, r.message),
+                                            android.widget.Toast.LENGTH_LONG).show();
+                                    appleAuthStatus = null;
+                                    probeAppleAuthAsync(current);
+                                });
+                            }, "fp-erase").start();
+                        }
+                    }).show();
+        } else {
+            launchFairPlayPicker();
+        }
+    }
+
+    private void launchFairPlayPicker() {
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .setType("*/*")
+                .addCategory(Intent.CATEGORY_OPENABLE);
+        try {
+            startActivityForResult(pick, REQUEST_FAIRPLAY_IMPORT);
+        } catch (android.content.ActivityNotFoundException e) {
+            android.widget.Toast.makeText(this, R.string.settings_apple_auth_fairplay_none,
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void importFairPlayUri(android.net.Uri uri) {
+        final Device current = Device.current(this);
+        final android.content.ContentResolver resolver = getContentResolver();
+        new Thread(() -> {
+            AppleAuth.Result r;
+            try (java.io.InputStream in = resolver.openInputStream(uri)) {
+                if (in == null) {
+                    r = new AppleAuth.Result(false, false, "cannot open file");
+                } else {
+                    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int total = 0;
+                    int n;
+                    while ((n = in.read(buf)) >= 0) {
+                        total += n;
+                        if (total > AppleAuth.MAX_FAIRPLAY_IMPORT_BYTES) {
+                            throw new java.io.IOException("file exceeds 2 MB limit");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                    r = AppleAuth.importFairPlay(out.toByteArray(), true);
+                }
+            } catch (java.io.IOException | SecurityException e) {
+                r = new AppleAuth.Result(false, false, e.getMessage());
+            }
+            final AppleAuth.Result res = r;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (res.ok) {
+                    android.widget.Toast.makeText(this, R.string.settings_apple_auth_fairplay_imported,
+                            android.widget.Toast.LENGTH_LONG).show();
+                    appleAuthStatus = null;
+                    probeAppleAuthAsync(current);
+                } else {
+                    String msg = res.message.isEmpty() ? getString(R.string.settings_apple_auth_need_running) : res.message;
+                    android.widget.Toast.makeText(this,
+                            getString(R.string.settings_apple_auth_fairplay_failed, msg),
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "fp-import").start();
+    }
+
+    private static final String[][] STOREFRONTS = new String[][] {
+            { "143465-19,29", "China Mainland (143465-19,29)" },
+            { "143441-1,29",  "United States (143441-1,29)" },
+            { "143463-19,29", "Hong Kong (143463-19,29)" },
+            { "143470-19,29", "Taiwan (143470-19,29)" },
+            { "143462-9,29",  "Japan (143462-9,29)" },
+            { "143444-2,29",  "United Kingdom (143444-2,29)" },
+            { "143464-1,29",  "Singapore (143464-1,29)" },
+    };
+
+    private static String storefrontLabel(String code) {
+        if (code == null || code.isEmpty()) return STOREFRONTS[0][1];
+        for (String[] item : STOREFRONTS) {
+            if (item[0].equals(code)) return item[1];
+        }
+        return code;
+    }
+
+    private void chooseStorefront(Device current) {
+        CharSequence[] labels = new CharSequence[STOREFRONTS.length];
+        for (int i = 0; i < STOREFRONTS.length; ++i) labels[i] = STOREFRONTS[i][1];
+        final java.io.File home = current.home(getApplicationContext());
+        Dialogs.builder(this)
+                .setTitle(R.string.settings_apple_auth_storefront)
+                .setItems(labels, (dialog, which) -> {
+                    String code = STOREFRONTS[which][0];
+                    new Thread(() -> {
+                        boolean ok = AppleAuth.setStorefront(home, code);
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            if (ok) {
+                                android.widget.Toast.makeText(this, R.string.settings_apple_auth_storefront_saved,
+                                        android.widget.Toast.LENGTH_SHORT).show();
+                            }
+                            appleAuthStatus = null;
+                            probeAppleAuthAsync(current);
+                        });
+                    }, "set-storefront").start();
+                }).show();
     }
 
     private void confirmRepairPermissions(Device current) {

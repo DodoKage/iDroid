@@ -353,6 +353,7 @@ void test_nac_payload_and_hosts() {
     idroid_http_response_free(&response);
     std::free(request_body);
 
+    check("installd and store procs allowed", idroid_auth_process_allowed("installd") && idroid_auth_process_allowed("MobileStore") && idroid_auth_process_allowed("Music"));
     check("Apple auth host gating", idroid_auth_is_apple_auth_host("gsa.apple.com") &&
           idroid_auth_is_apple_auth_host("setup.icloud.com") &&
           idroid_auth_is_apple_auth_host("setup.icloud.com.cn") &&
@@ -366,6 +367,7 @@ void test_nac_payload_and_hosts() {
 void test_ports_backoff_roles() {
     static_assert(IDROID_AUTH_DEFAULT_PORT == idroid::apple_auth::kDefaultPort);
     static_assert(IDROID_NAC_DEFAULT_PORT == idroid::apple_auth::kDefaultNacPort);
+    static_assert(IDROID_FAIRPLAY_DEFAULT_PORT == idroid::apple_auth::kDefaultFairplayPort);
     setenv("IDROID_APPLE_AUTH_PORT", "23101", 1);
     setenv("IDROID_APPLE_NAC_PORT", "23102", 1);
     check("Guest honors kernel port variables", idroid_auth_port() == 23101 && idroid_nac_port() == 23102);

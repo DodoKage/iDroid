@@ -313,6 +313,7 @@ const Entry kEntries[] = {
     {"kern.idroid.apple_auth", {0}, [] { return i32(proc::g_apple_auth_enabled); }},
     {"kern.idroid.apple_auth_port", {0}, [] { return i32(proc::g_apple_auth_port); }},
     {"kern.idroid.apple_auth_nac_port", {0}, [] { return i32(proc::g_apple_auth_nac_port); }},
+    {"kern.idroid.apple_auth_fairplay_port", {0}, [] { return i32(proc::g_apple_auth_fairplay_port); }},
     {"kern.idroid.bluetooth", {0}, [] { return i32(bluetooth::socket_path != nullptr); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
 };

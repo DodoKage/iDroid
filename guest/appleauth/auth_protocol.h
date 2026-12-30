@@ -16,6 +16,7 @@ extern "C" {
 
 #define IDROID_AUTH_DEFAULT_PORT 6969
 #define IDROID_NAC_DEFAULT_PORT 19836
+#define IDROID_FAIRPLAY_DEFAULT_PORT 6968
 #define IDROID_AUTH_BACKOFF_MILLISECONDS 5000
 #define IDROID_AUTH_LOG_LIMIT (512u * 1024u)
 #define IDROID_AUTH_MAX_HEADER 16384u
@@ -60,6 +61,7 @@ int idroid_auth_port_from_env(const char *variable, int fallback);
 int idroid_auth_get_port(const char *variable, int fallback);
 int idroid_auth_port(void);
 int idroid_nac_port(void);
+int idroid_fairplay_port(void);
 
 /* Synchronous loopback HTTP/1.1 client.  host must be exactly 127.0.0.1. */
 int idroid_http_request(const char *host, uint16_t port, const char *method,
@@ -109,6 +111,7 @@ int64_t idroid_auth_monotonic_milliseconds(void);
 int idroid_auth_is_denied_proc(const char *process_name);
 int idroid_auth_is_auth_proc(const char *process_name);
 int idroid_auth_is_store_proc(const char *process_name);
+int idroid_auth_is_install_proc(const char *process_name);
 int idroid_auth_process_allowed(const char *process_name);
 int idroid_auth_current_process_allowed(void);
 /* True only for Apple/iCloud authentication and store hostnames. */

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "appleauth.hpp"
+#include "fairplay_service.hpp"
+#include "store_service.hpp"
+
+#include <zlib.h>
 
 #include <algorithm>
 #include <array>
@@ -426,6 +430,61 @@ std::vector<std::uint8_t> decode_chunked(std::vector<std::uint8_t> body) {
     return result;
 }
 
+std::string hex_upper(const std::vector<std::uint8_t>& bytes) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const auto byte : bytes) {
+        out.push_back(kHex[byte >> 4]);
+        out.push_back(kHex[byte & 0x0fu]);
+    }
+    return out;
+}
+
+bool is_hex_string(std::string_view value, std::size_t expected_len) {
+    if (value.size() != expected_len) return false;
+    for (const char c : value) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::vector<std::uint8_t> gunzip_bytes(const std::vector<std::uint8_t>& input) {
+    if (input.empty()) return {};
+    z_stream strm{};
+    if (inflateInit2(&strm, 16 + MAX_WBITS) != Z_OK) return input;
+    strm.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(input.data()));
+    strm.avail_in = static_cast<uInt>(input.size());
+    std::vector<std::uint8_t> out;
+    std::array<std::uint8_t, 16384> buf{};
+    int ret = Z_OK;
+    while (ret == Z_OK) {
+        strm.next_out = buf.data();
+        strm.avail_out = static_cast<uInt>(buf.size());
+        ret = inflate(&strm, Z_NO_FLUSH);
+        const std::size_t produced = buf.size() - strm.avail_out;
+        if (produced > 0) {
+            out.insert(out.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(produced));
+            if (out.size() > 64 * 1024 * 1024) {
+                inflateEnd(&strm);
+                throw std::runtime_error("gzip response too large");
+            }
+        }
+    }
+    inflateEnd(&strm);
+    return (ret == Z_STREAM_END) ? out : input;
+}
+
+bool is_allowed_apple_https_host(std::string_view host) {
+    return host == "gsa.apple.com" || host == "apple.com" ||
+           host.ends_with(".apple.com") || host.ends_with(".icloud.com") ||
+           host.ends_with(".icloud.com.cn") || host.ends_with(".mzstatic.com") ||
+           host.ends_with(".cdn-apple.com") || host.ends_with(".akamaized.net") ||
+           host.ends_with(".edgesuite.net");
+}
+
 class MbedTlsTransport final : public HttpTransport {
   public:
     explicit MbedTlsTransport(std::filesystem::path ca_bundle) : ca_bundle_(std::move(ca_bundle)) {
@@ -437,18 +496,62 @@ class MbedTlsTransport final : public HttpTransport {
             else if (std::filesystem::is_regular_file(linux_bundle)) ca_bundle_ = linux_bundle;
         }
     }
+
     TransportResponse request(const TransportRequest& request) override {
-        const auto target = parse_url(request.url);
+        ensure_apple_root_if_needed(request.url);
+        return request_redirect(request, 0);
+    }
+
+    DownloadResult download_to_file(const std::string& url,
+                                    const std::map<std::string, std::string>& headers,
+                                    const std::filesystem::path& output_path,
+                                    const DownloadCallbacks& callbacks,
+                                    bool allow_insecure_url) override {
+        DownloadResult final_res;
+        constexpr int kMaxAttempts = 3;
+        std::uint64_t received_so_far = 0;
+        std::string current_url = url;
+
+        for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+            if (callbacks.is_cancelled && callbacks.is_cancelled()) {
+                final_res.error = "cancelled";
+                return final_res;
+            }
+            const bool resuming = (attempt > 1 && received_so_far > 0);
+            DownloadResult res = download_once(
+                current_url, headers, output_path, received_so_far, resuming,
+                callbacks, allow_insecure_url, 0);
+            if (res.error.empty() && res.status >= 200 && res.status < 300) {
+                return res;
+            }
+            final_res = res;
+            if (!res.retryable || attempt >= kMaxAttempts) break;
+            if (callbacks.is_cancelled && callbacks.is_cancelled()) {
+                final_res.error = "cancelled";
+                return final_res;
+            }
+            struct stat st{};
+            if (stat(output_path.c_str(), &st) == 0 && st.st_size > 0) {
+                received_so_far = static_cast<std::uint64_t>(st.st_size);
+            } else {
+                received_so_far = 0;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(1 << (attempt - 1)));
+        }
+        return final_res;
+    }
+
+  private:
+    void ensure_apple_root_if_needed(const std::string& url) {
+        const auto target = parse_url(url);
         const bool is_apple_pki_host =
             target && (target->host == "gsa.apple.com" || target->host == "setup.icloud.com" ||
                        target->host.ends_with(".apple.com") || target->host.ends_with(".icloud.com") ||
                        target->host.ends_with(".icloud.com.cn"));
         if (use_system_roots_ && is_apple_pki_host && target->host != "www.apple.com") {
-            // GSA uses the Apple Inc. Root published at www.apple.com/certificateauthority/.
-            // Some Linux and Android stores only have the public Web PKI roots.
             std::call_once(root_once_, [this] {
                 const auto root = request_redirect(
-                    {"GET", "https://www.apple.com/appleca/AppleIncRootCertificate.cer", {}, {}}, 0);
+                    {"GET", "https://www.apple.com/appleca/AppleIncRootCertificate.cer", {}, {}, true}, 0);
                 if (root.status != 200 || hex(digest_bytes("", root.body)) !=
                     "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024") {
                     throw std::runtime_error("Apple root certificate verification failed");
@@ -456,17 +559,32 @@ class MbedTlsTransport final : public HttpTransport {
                 apple_root_ = root.body;
             });
         }
-        return request_redirect(request, 0);
     }
 
-  private:
+    void setup_tls_roots(mbedtls_x509_crt& certificate, const std::string& host) {
+        int ca_result = -1;
+        if (!ca_bundle_.empty() && std::filesystem::is_regular_file(ca_bundle_)) {
+            ca_result = mbedtls_x509_crt_parse_file(&certificate, ca_bundle_.c_str());
+        } else if (!ca_bundle_.empty() && std::filesystem::is_directory(ca_bundle_)) {
+            ca_result = mbedtls_x509_crt_parse_path(&certificate, ca_bundle_.c_str());
+        }
+        if (ca_result < 0 || certificate.raw.p == nullptr) {
+            throw std::runtime_error("no usable TLS trust roots");
+        }
+        if ((host == "gsa.apple.com" || host == "setup.icloud.com" ||
+             host.ends_with(".apple.com") || host.ends_with(".icloud.com") ||
+             host.ends_with(".icloud.com.cn")) &&
+            !apple_root_.empty() &&
+            mbedtls_x509_crt_parse_der(&certificate, apple_root_.data(), apple_root_.size()) != 0) {
+            throw std::runtime_error("invalid Apple root certificate");
+        }
+    }
+
     TransportResponse request_redirect(const TransportRequest& request, unsigned depth) {
-        if (depth > 4) throw std::runtime_error("too many HTTPS redirects");
+        if (depth > 5) throw std::runtime_error("too many HTTPS redirects");
         const auto parsed = parse_url(request.url);
         if (!parsed || parsed->scheme != "https") throw std::runtime_error("Apple URL is not HTTPS");
-        if (parsed->host != "gsa.apple.com" && !parsed->host.ends_with(".apple.com") &&
-            !parsed->host.ends_with(".icloud.com") && !parsed->host.ends_with(".icloud.com.cn") &&
-            !parsed->host.ends_with(".cdn-apple.com")) {
+        if (!is_allowed_apple_https_host(parsed->host)) {
             throw std::runtime_error("Apple URL host rejected");
         }
         mbedtls_net_context net;
@@ -487,61 +605,16 @@ class MbedTlsTransport final : public HttpTransport {
             if (mbedtls_ctr_drbg_seed(&random, mbedtls_entropy_func, &entropy, seed, 21) != 0) {
                 throw std::runtime_error("TLS random setup failed");
             }
-            int ca_result = -1;
-            if (!ca_bundle_.empty() && std::filesystem::is_regular_file(ca_bundle_)) {
-                ca_result = mbedtls_x509_crt_parse_file(&certificate, ca_bundle_.c_str());
-            } else if (!ca_bundle_.empty() && std::filesystem::is_directory(ca_bundle_)) {
-                ca_result = mbedtls_x509_crt_parse_path(&certificate, ca_bundle_.c_str());
+            setup_tls_roots(certificate, parsed->host);
+            if (mbedtls_net_connect(&net, parsed->host.c_str(), parsed->port.c_str(), MBEDTLS_NET_PROTO_TCP) != 0) {
+                throw std::runtime_error("Apple HTTPS connect failed");
             }
-            // A positive result counts skipped entries in a file or directory.
-            // CONNECT still requires a trusted certificate for the destination.
-            if (ca_result < 0 || certificate.raw.p == nullptr)
-                throw std::runtime_error("no usable TLS trust roots");
-            if ((parsed->host == "gsa.apple.com" || parsed->host == "setup.icloud.com" ||
-                 parsed->host.ends_with(".apple.com") || parsed->host.ends_with(".icloud.com") ||
-                 parsed->host.ends_with(".icloud.com.cn")) &&
-                !apple_root_.empty() &&
-                mbedtls_x509_crt_parse_der(&certificate, apple_root_.data(), apple_root_.size()) != 0)
-                throw std::runtime_error("invalid Apple root certificate");
-            const auto proxy = no_proxy_for(parsed->host) ? std::nullopt : proxy_endpoint();
-            const std::string connect_host = proxy ? proxy->first : parsed->host;
-            const std::string connect_port = proxy ? proxy->second : parsed->port;
-            if (mbedtls_net_connect(&net, connect_host.c_str(), connect_port.c_str(),
-                                    MBEDTLS_NET_PROTO_TCP) != 0) {
-                throw std::runtime_error("HTTPS connection failed");
-            }
-            timeval timeout{30, 0};
-            setsockopt(net.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-            setsockopt(net.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-            if (proxy) {
-                std::string connect = "CONNECT " + parsed->host + ":" + parsed->port +
-                                      " HTTP/1.1\r\nHost: " + parsed->host + ":" +
-                                      parsed->port + "\r\nConnection: close\r\n";
-                if (const auto authorization = proxy_authorization()) {
-                    connect += "Proxy-Authorization: " + *authorization + "\r\n";
-                }
-                connect += "\r\n";
-                std::size_t sent = 0;
-                while (sent < connect.size()) {
-                    const auto count = send(net.fd, connect.data() + sent, connect.size() - sent, MSG_NOSIGNAL);
-                    if (count <= 0) throw std::runtime_error("HTTPS proxy CONNECT failed");
-                    sent += static_cast<std::size_t>(count);
-                }
-                std::string proxy_reply;
-                std::array<char, 1024> proxy_chunk{};
-                while (proxy_reply.find("\r\n\r\n") == std::string::npos && proxy_reply.size() < 16 * 1024) {
-                    const auto count = recv(net.fd, proxy_chunk.data(), proxy_chunk.size(), 0);
-                    if (count <= 0) throw std::runtime_error("HTTPS proxy closed CONNECT");
-                    proxy_reply.append(proxy_chunk.data(), static_cast<std::size_t>(count));
-                }
-                if (proxy_reply.rfind("HTTP/1.1 200", 0) != 0 && proxy_reply.rfind("HTTP/1.0 200", 0) != 0) {
-                    throw std::runtime_error("HTTPS proxy rejected CONNECT");
-                }
-            }
-            if (mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT,
-                                            MBEDTLS_SSL_TRANSPORT_STREAM,
+            timeval tv{25, 0};
+            setsockopt(net.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(net.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                             MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
-                throw std::runtime_error("TLS configuration failed");
+                throw std::runtime_error("TLS config failed");
             }
             mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
             mbedtls_ssl_conf_ca_chain(&config, &certificate, nullptr);
@@ -554,33 +627,36 @@ class MbedTlsTransport final : public HttpTransport {
             int handshake = 0;
             while ((handshake = mbedtls_ssl_handshake(&ssl)) != 0) {
                 if (handshake != MBEDTLS_ERR_SSL_WANT_READ && handshake != MBEDTLS_ERR_SSL_WANT_WRITE) {
-                    throw std::runtime_error("TLS handshake failed (" + std::to_string(handshake) + ")");
+                    throw std::runtime_error("Apple TLS handshake failed");
                 }
             }
-            std::string wire = request.method + " " + parsed->path + " HTTP/1.1\r\nHost: " +
-                               parsed->host + "\r\nConnection: close\r\n";
-            bool content_length = false;
+            std::string wire = request.method + " " + parsed->path + " HTTP/1.1\r\nHost: " + parsed->host +
+                               "\r\nConnection: close\r\n";
+            bool has_accept_encoding = false;
             for (const auto& [name, value] : request.headers) {
-                const auto lower = lower_header_name(name);
-                if (lower == "host" || lower == "connection") continue;
-                if (lower == "content-length") content_length = true;
+                if (lower_header_name(name) == "host" || lower_header_name(name) == "content-length" ||
+                    lower_header_name(name) == "connection") {
+                    continue;
+                }
+                if (lower_header_name(name) == "accept-encoding") has_accept_encoding = true;
                 wire += name + ": " + value + "\r\n";
             }
-            if (!content_length && request.method != "GET" && request.method != "HEAD") {
+            if (!has_accept_encoding) wire += "Accept-Encoding: identity\r\n";
+            if (!request.body.empty() || request.method == "POST") {
                 wire += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
             }
             wire += "\r\n";
-            wire.append(reinterpret_cast<const char*>(request.body.data()), request.body.size());
-            std::size_t written = 0;
-            while (written < wire.size()) {
-                const int count = mbedtls_ssl_write(
-                    &ssl, reinterpret_cast<const unsigned char*>(wire.data() + written),
-                    wire.size() - written);
-                if (count <= 0) throw std::runtime_error("HTTPS write failed");
-                written += static_cast<std::size_t>(count);
+            std::vector<std::uint8_t> outbound(wire.begin(), wire.end());
+            outbound.insert(outbound.end(), request.body.begin(), request.body.end());
+            std::size_t sent = 0;
+            while (sent < outbound.size()) {
+                const int count = mbedtls_ssl_write(&ssl, outbound.data() + sent, outbound.size() - sent);
+                if (count == MBEDTLS_ERR_SSL_WANT_READ || count == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+                if (count <= 0) throw std::runtime_error("Apple HTTPS write failed");
+                sent += static_cast<std::size_t>(count);
             }
             std::vector<std::uint8_t> raw;
-            std::array<std::uint8_t, 8192> chunk{};
+            std::array<std::uint8_t, 16384> chunk{};
             for (;;) {
                 const int count = mbedtls_ssl_read(&ssl, chunk.data(), chunk.size());
                 if (count == 0 || count == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) break;
@@ -609,7 +685,12 @@ class MbedTlsTransport final : public HttpTransport {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
                 const auto colon = line.find(':');
                 if (colon == std::string::npos) continue;
-                result.headers[lower_header_name(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+                const std::string key = lower_header_name(trim(line.substr(0, colon)));
+                const std::string val = trim(line.substr(colon + 1));
+                if (key == "set-cookie") {
+                    result.set_cookies.push_back(val);
+                }
+                result.headers[key] = val;
             }
             result.final_url = request.url;
             result.body.assign(raw.begin() + static_cast<std::ptrdiff_t>(header_size), raw.end());
@@ -624,7 +705,12 @@ class MbedTlsTransport final : public HttpTransport {
                     result.body.resize(expected);
                 }
             }
-            if (result.status == 301 || result.status == 302 || result.status == 307 || result.status == 308) {
+            if (const auto enc = header_value(result.headers, "content-encoding");
+                enc && lower_header_name(*enc).find("gzip") != std::string::npos) {
+                result.body = gunzip_bytes(result.body);
+            }
+            if (request.follow_redirects &&
+                (result.status == 301 || result.status == 302 || result.status == 307 || result.status == 308)) {
                 if (const auto location = header_value(result.headers, "location")) {
                     auto redirected = request;
                     redirected.url = resolve_redirect_url(request.url, *location);
@@ -649,6 +735,411 @@ class MbedTlsTransport final : public HttpTransport {
         mbedtls_net_free(&net);
         return result;
     }
+
+    DownloadResult download_once(const std::string& url,
+                                 const std::map<std::string, std::string>& headers,
+                                 const std::filesystem::path& output_path,
+                                 std::uint64_t resume_offset,
+                                 bool resuming,
+                                 const DownloadCallbacks& callbacks,
+                                 bool allow_insecure_url,
+                                 unsigned depth) {
+        DownloadResult res;
+        if (depth > 5) {
+            res.error = "too many redirects";
+            return res;
+        }
+        const auto parsed = parse_url(url);
+        if (!parsed) {
+            res.error = "invalid URL";
+            return res;
+        }
+        const bool use_tls = (parsed->scheme == "https");
+        if (!use_tls && !(allow_insecure_url && parsed->scheme == "http")) {
+            res.error = "URL is not HTTPS";
+            return res;
+        }
+        if (!allow_insecure_url && !is_allowed_apple_https_host(parsed->host)) {
+            res.error = "host rejected";
+            return res;
+        }
+        if (use_tls) {
+            try {
+                ensure_apple_root_if_needed(url);
+            } catch (const std::exception& e) {
+                res.error = e.what();
+                res.retryable = true;
+                return res;
+            }
+        }
+
+        mbedtls_net_context net;
+        mbedtls_net_init(&net);
+        mbedtls_ssl_context ssl;
+        mbedtls_ssl_init(&ssl);
+        mbedtls_ssl_config config;
+        mbedtls_ssl_config_init(&config);
+        mbedtls_ctr_drbg_context random;
+        mbedtls_ctr_drbg_init(&random);
+        mbedtls_entropy_context entropy;
+        mbedtls_entropy_init(&entropy);
+        mbedtls_x509_crt certificate;
+        mbedtls_x509_crt_init(&certificate);
+        int out_fd = -1;
+
+        auto cleanup = [&] {
+            if (out_fd >= 0) close(out_fd);
+            mbedtls_x509_crt_free(&certificate);
+            mbedtls_entropy_free(&entropy);
+            mbedtls_ctr_drbg_free(&random);
+            mbedtls_ssl_config_free(&config);
+            mbedtls_ssl_free(&ssl);
+            mbedtls_net_free(&net);
+        };
+
+        auto read_net = [&](std::uint8_t* dst, std::size_t cap) -> int {
+            if (use_tls) {
+                for (;;) {
+                    const int n = mbedtls_ssl_read(&ssl, dst, cap);
+                    if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+                    if (n == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+                    return n;
+                }
+            }
+            for (;;) {
+                const ssize_t n = recv(net.fd, dst, cap, 0);
+                if (n < 0 && errno == EINTR) continue;
+                return static_cast<int>(n);
+            }
+        };
+
+        auto write_net = [&](const std::uint8_t* src, std::size_t len) -> bool {
+            std::size_t sent = 0;
+            while (sent < len) {
+                int n = 0;
+                if (use_tls) {
+                    n = mbedtls_ssl_write(&ssl, src + sent, len - sent);
+                    if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
+                } else {
+                    n = static_cast<int>(send(net.fd, src + sent, len - sent, MSG_NOSIGNAL));
+                    if (n < 0 && errno == EINTR) continue;
+                }
+                if (n <= 0) return false;
+                sent += static_cast<std::size_t>(n);
+            }
+            return true;
+        };
+
+        try {
+            if (mbedtls_net_connect(&net, parsed->host.c_str(), parsed->port.c_str(), MBEDTLS_NET_PROTO_TCP) != 0) {
+                res.error = "connect failed";
+                res.retryable = true;
+                cleanup();
+                return res;
+            }
+            timeval tv{30, 0};
+            setsockopt(net.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(net.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+            if (use_tls) {
+                const auto seed = reinterpret_cast<const unsigned char*>("idroid-appleauth-dl");
+                if (mbedtls_ctr_drbg_seed(&random, mbedtls_entropy_func, &entropy, seed, 19) != 0) {
+                    throw std::runtime_error("TLS random setup failed");
+                }
+                setup_tls_roots(certificate, parsed->host);
+                if (mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+                                                MBEDTLS_SSL_PRESET_DEFAULT) != 0) {
+                    throw std::runtime_error("TLS config failed");
+                }
+                mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
+                mbedtls_ssl_conf_ca_chain(&config, &certificate, nullptr);
+                mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &random);
+                if (mbedtls_ssl_setup(&ssl, &config) != 0 ||
+                    mbedtls_ssl_set_hostname(&ssl, parsed->host.c_str()) != 0) {
+                    throw std::runtime_error("TLS setup failed");
+                }
+                mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, nullptr);
+                int hs = 0;
+                while ((hs = mbedtls_ssl_handshake(&ssl)) != 0) {
+                    if (hs != MBEDTLS_ERR_SSL_WANT_READ && hs != MBEDTLS_ERR_SSL_WANT_WRITE) {
+                        res.error = "TLS handshake failed";
+                        res.retryable = true;
+                        cleanup();
+                        return res;
+                    }
+                }
+            }
+
+            std::string wire = "GET " + parsed->path + " HTTP/1.1\r\nHost: " + parsed->host +
+                               "\r\nConnection: close\r\nAccept-Encoding: identity\r\n";
+            for (const auto& [name, value] : headers) {
+                const auto low = lower_header_name(name);
+                if (low == "host" || low == "connection" || low == "accept-encoding" || low == "range") continue;
+                wire += name + ": " + value + "\r\n";
+            }
+            if (resuming && resume_offset > 0) {
+                wire += "Range: bytes=" + std::to_string(resume_offset) + "-\r\n";
+            }
+            wire += "\r\n";
+            if (!write_net(reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size())) {
+                res.error = "write failed";
+                res.retryable = true;
+                cleanup();
+                return res;
+            }
+
+            std::vector<std::uint8_t> head_buf;
+            std::array<std::uint8_t, 65536> buf{};
+            std::size_t header_end = std::string::npos;
+            while (header_end == std::string::npos) {
+                if (callbacks.is_cancelled && callbacks.is_cancelled()) {
+                    res.error = "cancelled";
+                    cleanup();
+                    return res;
+                }
+                const int n = read_net(buf.data(), buf.size());
+                if (n <= 0) {
+                    res.error = "unexpected EOF in headers";
+                    res.retryable = true;
+                    cleanup();
+                    return res;
+                }
+                head_buf.insert(head_buf.end(), buf.begin(), buf.begin() + n);
+                constexpr std::string_view delim = "\r\n\r\n";
+                const auto it = std::search(head_buf.begin(), head_buf.end(), delim.begin(), delim.end());
+                if (it != head_buf.end()) {
+                    header_end = static_cast<std::size_t>(it - head_buf.begin()) + 4;
+                    break;
+                }
+                if (head_buf.size() > 65536) {
+                    res.error = "headers too large";
+                    cleanup();
+                    return res;
+                }
+            }
+
+            const std::string hdr_str(head_buf.begin(),
+                                      head_buf.begin() + static_cast<std::ptrdiff_t>(header_end));
+            std::istringstream lines(hdr_str);
+            std::string line;
+            if (!std::getline(lines, line)) {
+                res.error = "missing status";
+                cleanup();
+                return res;
+            }
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::istringstream sl(line);
+            std::string ver;
+            if (!(sl >> ver >> res.status) || res.status < 100 || res.status > 599) {
+                res.error = "invalid HTTP status";
+                cleanup();
+                return res;
+            }
+            std::map<std::string, std::string> resp_hdrs;
+            while (std::getline(lines, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                const auto colon = line.find(':');
+                if (colon == std::string::npos) continue;
+                resp_hdrs[lower_header_name(trim(line.substr(0, colon)))] = trim(line.substr(colon + 1));
+            }
+
+            if (res.status == 301 || res.status == 302 || res.status == 307 || res.status == 308) {
+                const auto loc = header_value(resp_hdrs, "location");
+                cleanup();
+                if (!loc || loc->empty()) {
+                    res.error = "redirect without location";
+                    return res;
+                }
+                const std::string next_url = resolve_redirect_url(url, *loc);
+                if (next_url.empty()) {
+                    res.error = "invalid redirect URL";
+                    return res;
+                }
+                return download_once(next_url, headers, output_path, resume_offset, resuming,
+                                     callbacks, allow_insecure_url, depth + 1);
+            }
+
+            const bool is_partial = (resuming && res.status == 206);
+            if (res.status != 200 && !is_partial) {
+                res.error = "HTTP " + std::to_string(res.status);
+                res.retryable = (res.status >= 500 || res.status == 429);
+                cleanup();
+                return res;
+            }
+
+            std::uint64_t expected_body = 0;
+            bool have_length = false;
+            if (const auto cl = header_value(resp_hdrs, "content-length")) {
+                std::uint64_t v = 0;
+                const auto r = std::from_chars(cl->data(), cl->data() + cl->size(), v);
+                if (r.ec == std::errc{} && r.ptr == cl->data() + cl->size()) {
+                    expected_body = v;
+                    have_length = true;
+                }
+            }
+            const bool chunked = [&] {
+                const auto te = header_value(resp_hdrs, "transfer-encoding");
+                return te && lower_header_name(*te).find("chunked") != std::string::npos;
+            }();
+
+            const int flags = is_partial ? (O_WRONLY | O_APPEND | O_CLOEXEC)
+                                         : (O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC);
+            out_fd = open(output_path.c_str(), flags, 0600);
+            if (out_fd < 0) {
+                res.error = "cannot open output file";
+                cleanup();
+                return res;
+            }
+
+            std::uint64_t base_received = is_partial ? resume_offset : 0;
+            std::uint64_t total_expected = have_length ? (base_received + expected_body) : 0;
+            std::uint64_t body_written = 0;
+
+            auto write_file_chunk = [&](const std::uint8_t* data, std::size_t n) -> bool {
+                std::size_t off = 0;
+                while (off < n) {
+                    const ssize_t w = write(out_fd, data + off, n - off);
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) return false;
+                    off += static_cast<std::size_t>(w);
+                }
+                body_written += n;
+                if (callbacks.on_progress) {
+                    callbacks.on_progress(base_received + body_written, total_expected);
+                }
+                return true;
+            };
+
+            if (!chunked) {
+                if (head_buf.size() > header_end) {
+                    std::size_t avail = head_buf.size() - header_end;
+                    if (have_length && avail > expected_body) avail = static_cast<std::size_t>(expected_body);
+                    if (!write_file_chunk(head_buf.data() + header_end, avail)) {
+                        res.error = "disk write failed";
+                        cleanup();
+                        return res;
+                    }
+                }
+                while (!have_length || body_written < expected_body) {
+                    if (callbacks.is_cancelled && callbacks.is_cancelled()) {
+                        res.error = "cancelled";
+                        cleanup();
+                        return res;
+                    }
+                    const int n = read_net(buf.data(), buf.size());
+                    if (n == 0) break;
+                    if (n < 0) {
+                        res.error = "network read interrupted";
+                        res.retryable = true;
+                        cleanup();
+                        return res;
+                    }
+                    std::size_t take = static_cast<std::size_t>(n);
+                    if (have_length && body_written + take > expected_body) {
+                        take = static_cast<std::size_t>(expected_body - body_written);
+                    }
+                    if (!write_file_chunk(buf.data(), take)) {
+                        res.error = "disk write failed";
+                        cleanup();
+                        return res;
+                    }
+                }
+                if (have_length && body_written < expected_body) {
+                    res.error = "truncated download";
+                    res.retryable = true;
+                    cleanup();
+                    return res;
+                }
+            } else {
+                std::vector<std::uint8_t> cbuf(
+                    head_buf.begin() + static_cast<std::ptrdiff_t>(header_end), head_buf.end());
+                std::size_t pos = 0;
+                auto ensure_bytes = [&](std::size_t need) -> bool {
+                    while (cbuf.size() - pos < need) {
+                        if (pos > 65536) {
+                            cbuf.erase(cbuf.begin(), cbuf.begin() + static_cast<std::ptrdiff_t>(pos));
+                            pos = 0;
+                        }
+                        if (callbacks.is_cancelled && callbacks.is_cancelled()) return false;
+                        const int n = read_net(buf.data(), buf.size());
+                        if (n <= 0) return false;
+                        cbuf.insert(cbuf.end(), buf.begin(), buf.begin() + n);
+                    }
+                    return true;
+                };
+                for (;;) {
+                    std::size_t crlf = std::string::npos;
+                    for (;;) {
+                        for (std::size_t i = pos; i + 1 < cbuf.size(); ++i) {
+                            if (cbuf[i] == '\r' && cbuf[i + 1] == '\n') {
+                                crlf = i;
+                                break;
+                            }
+                        }
+                        if (crlf != std::string::npos) break;
+                        if (!ensure_bytes((cbuf.size() - pos) + 1)) {
+                            res.error = "truncated chunked download";
+                            res.retryable = true;
+                            cleanup();
+                            return res;
+                        }
+                    }
+                    std::string len_str(reinterpret_cast<const char*>(cbuf.data() + pos), crlf - pos);
+                    const auto semi = len_str.find(';');
+                    if (semi != std::string::npos) len_str.resize(semi);
+                    len_str = trim(len_str);
+                    std::size_t chunk_len = 0;
+                    const auto pr = std::from_chars(len_str.data(), len_str.data() + len_str.size(), chunk_len, 16);
+                    if (pr.ec != std::errc{} || pr.ptr != len_str.data() + len_str.size()) {
+                        res.error = "invalid chunk size";
+                        cleanup();
+                        return res;
+                    }
+                    pos = crlf + 2;
+                    if (chunk_len == 0) break;
+                    std::size_t rem = chunk_len;
+                    while (rem > 0) {
+                        if (pos == cbuf.size()) {
+                            cbuf.clear();
+                            pos = 0;
+                            if (!ensure_bytes(1)) {
+                                res.error = "truncated chunk data";
+                                res.retryable = true;
+                                cleanup();
+                                return res;
+                            }
+                        }
+                        const std::size_t take = std::min(rem, cbuf.size() - pos);
+                        if (!write_file_chunk(cbuf.data() + pos, take)) {
+                            res.error = "disk write failed";
+                            cleanup();
+                            return res;
+                        }
+                        pos += take;
+                        rem -= take;
+                    }
+                    if (!ensure_bytes(2)) {
+                        res.error = "missing chunk trailer";
+                        res.retryable = true;
+                        cleanup();
+                        return res;
+                    }
+                    pos += 2;
+                }
+            }
+
+            (void)fchmod(out_fd, 0600);
+            res.bytes = base_received + body_written;
+            cleanup();
+            return res;
+        } catch (const std::exception& e) {
+            res.error = e.what();
+            res.retryable = true;
+            cleanup();
+            return res;
+        }
+    }
+
     std::filesystem::path ca_bundle_;
     bool use_system_roots_ = false;
     std::once_flag root_once_;
@@ -855,6 +1346,67 @@ std::optional<std::vector<std::uint8_t>> base64_decode(std::string_view value) {
     return result;
 }
 
+std::string derive_nac_serial_number(std::string_view hardware_hex, std::string_view device_id) {
+    std::string hw_lower(hardware_hex);
+    for (char& c : hw_lower) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    const std::string seed = hw_lower + ":" + std::string(device_id) + ":nac-arm64-v1";
+    const auto digest = digest_bytes("", std::vector<std::uint8_t>(seed.begin(), seed.end()));
+    static constexpr char kAlpha[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    char ser[11];
+    for (int i = 0; i < 10; ++i) ser[i] = kAlpha[digest[static_cast<std::size_t>(16 + i)] & 31u];
+    ser[10] = '\0';
+    return std::string(ser);
+}
+
+DownloadResult HttpTransport::download_to_file(const std::string& url,
+                                               const std::map<std::string, std::string>& headers,
+                                               const std::filesystem::path& output_path,
+                                               const DownloadCallbacks& callbacks,
+                                               bool allow_insecure_url) {
+    (void)allow_insecure_url;
+    DownloadResult out;
+    if (callbacks.is_cancelled && callbacks.is_cancelled()) {
+        out.error = "cancelled";
+        return out;
+    }
+    try {
+        TransportRequest req;
+        req.method = "GET";
+        req.url = url;
+        req.headers = headers;
+        const auto resp = request(req);
+        out.status = resp.status;
+        if (resp.status < 200 || resp.status >= 300) {
+            out.error = "HTTP " + std::to_string(resp.status);
+            return out;
+        }
+        const int fd = open(output_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            out.error = "cannot open output file";
+            return out;
+        }
+        std::size_t off = 0;
+        while (off < resp.body.size()) {
+            const ssize_t w = write(fd, resp.body.data() + off, resp.body.size() - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                close(fd);
+                out.error = "write failed";
+                return out;
+            }
+            off += static_cast<std::size_t>(w);
+        }
+        close(fd);
+        out.bytes = resp.body.size();
+        if (callbacks.on_progress) callbacks.on_progress(out.bytes, out.bytes);
+    } catch (const std::exception& e) {
+        out.error = e.what();
+    }
+    return out;
+}
+
 Logger::Logger(std::filesystem::path path) : path_(std::move(path)) {}
 
 void Logger::set_path(std::filesystem::path path) {
@@ -960,14 +1512,16 @@ void IdentityStore::write_private(const std::filesystem::path& path,
 
 Identity IdentityStore::make_identity() const {
     const auto hardware = random_bytes(20);
+    const auto lu_raw = random_bytes(32);
+    const auto sg_raw = random_bytes(6);
     Identity result;
     result.schema = 2;
     result.device_id = uuid();
-    result.local_user_hash = base64_encode(
-        std::vector<std::uint8_t>(result.device_id.begin(), result.device_id.end()));
     result.hardware_hash = hex(hardware);
+    result.local_user_hash = hex_upper(lu_raw);
+    result.store_guid = hex_upper(sg_raw);
     result.routing_info = "0";
-    result.serial_number = requested_serial_;
+    result.serial_number = derive_nac_serial_number(result.hardware_hash, result.device_id);
     result.client_info = "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
     result.timezone = "UTC";
     result.locale = "en_US";
@@ -982,10 +1536,12 @@ Identity IdentityStore::read_identity() const {
     }
     const std::string text(bytes.begin(), bytes.end());
     const auto schema = json_integer_field(text, "schema").value_or(
-        json_integer_field(text, "version").value_or(0));
+        json_integer_field(text, "schema_version").value_or(
+            json_integer_field(text, "version").value_or(0)));
     const auto device_id = json_string_field(text, "device_id");
     const auto local = json_string_field(text, "local_user_hash");
-    const auto hardware = json_string_field(text, "hardware_hash");
+    auto hardware = json_string_field(text, "hardware_hash");
+    if (!hardware) hardware = json_string_field(text, "hardware_hex");
     if (schema != 2 || !device_id || !local || !hardware ||
         device_id->size() != 36 || hardware->size() != 40 || unhex(*hardware).size() != 20) {
         throw std::runtime_error("unsupported identity schema");
@@ -994,7 +1550,8 @@ Identity IdentityStore::read_identity() const {
     result.schema = 2;
     result.device_id = *device_id;
     result.local_user_hash = *local;
-    result.hardware_hash = *hardware;
+    result.hardware_hash = lower(*hardware);
+    result.store_guid = json_string_field(text, "store_guid").value_or("");
     result.routing_info = json_string_field(text, "routing_info").value_or("0");
     result.serial_number = json_string_field(text, "serial_number").value_or("");
     result.client_info = json_string_field(text, "client_info").value_or(
@@ -1002,17 +1559,19 @@ Identity IdentityStore::read_identity() const {
     result.timezone = json_string_field(text, "timezone").value_or("UTC");
     result.locale = json_string_field(text, "locale").value_or("en_US");
     result.created_at = json_integer_field(text, "created_at").value_or(0);
-    if (!valid_serial(result.serial_number)) throw std::runtime_error("invalid identity serial");
     return result;
 }
 
 void IdentityStore::save_identity() {
     std::string text = "{\n";
     text += "  \"schema\":2,\n";
+    text += "  \"schema_version\":2,\n";
     text += "  \"version\":2,\n";
     text += "  \"device_id\":" + json_string(identity_.device_id) + ",\n";
     text += "  \"local_user_hash\":" + json_string(identity_.local_user_hash) + ",\n";
     text += "  \"hardware_hash\":" + json_string(identity_.hardware_hash) + ",\n";
+    text += "  \"hardware_hex\":" + json_string(identity_.hardware_hash) + ",\n";
+    text += "  \"store_guid\":" + json_string(identity_.store_guid) + ",\n";
     text += "  \"routing_info\":" + json_string(identity_.routing_info) + ",\n";
     text += "  \"serial_number\":" + json_string(identity_.serial_number) + ",\n";
     text += "  \"client_info\":" + json_string(identity_.client_info) + ",\n";
@@ -1032,28 +1591,40 @@ Identity IdentityStore::load_or_create() {
     if (safe_regular_file(directory_ / "identity.json")) {
         identity_ = read_identity();
         bool changed = false;
-        const std::string expected_lu = base64_encode(
-            std::vector<std::uint8_t>(identity_.device_id.begin(), identity_.device_id.end()));
-        if (identity_.local_user_hash != expected_lu) {
-            identity_.local_user_hash = expected_lu;
-            remove_private_file(directory_ / "gsa_profile.bin");
+        bool clear_gsa = false;
+        if (!is_hex_string(identity_.local_user_hash, 64)) {
+            identity_.local_user_hash = hex_upper(random_bytes(32));
+            changed = true;
+            clear_gsa = true;
+        }
+        if (!is_hex_string(identity_.store_guid, 12)) {
+            identity_.store_guid = hex_upper(random_bytes(6));
             changed = true;
         }
-        const std::string expected_client_info = "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        const std::string expected_serial =
+            derive_nac_serial_number(identity_.hardware_hash, identity_.device_id);
+        if (identity_.serial_number != expected_serial) {
+            identity_.serial_number = expected_serial;
+            changed = true;
+            clear_gsa = true;
+        }
+        const std::string expected_client_info =
+            "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
         if (identity_.client_info.rfind("<iPhone", 0) == 0 || identity_.client_info.empty()) {
             identity_.client_info = expected_client_info;
-            remove_private_file(directory_ / "gsa_profile.bin");
             changed = true;
+            clear_gsa = true;
         }
-        if (!requested_serial_.empty() && identity_.serial_number != requested_serial_) {
-            identity_.serial_number = requested_serial_;
-            changed = true;
+        if (clear_gsa) {
+            remove_private_file(directory_ / "gsa_profile.bin");
+            identity_.routing_info = "0";
         }
         if (changed) save_identity();
-    } else {
-        identity_ = make_identity();
-        save_identity();
+        loaded_ = true;
+        return identity_;
     }
+    identity_ = make_identity();
+    save_identity();
     loaded_ = true;
     return identity_;
 }
@@ -1157,6 +1728,11 @@ Daemon::Daemon(DaemonConfig config)
         config_.nac_signer = make_iosstore_nac_signer(
             config_.transport, identity.device_id, identity.hardware_hash, config_.state_dir);
     }
+    store_service_ = std::make_unique<StoreService>(
+        config_.state_dir, store_, config_.transport, logger_);
+    fairplay_service_ = std::make_unique<FairPlayService>(
+        config_.state_dir, config_.fairplay_port, config_.transport, logger_,
+        config_.allow_insecure_url);
 }
 
 Daemon::~Daemon() {
@@ -1165,6 +1741,7 @@ Daemon::~Daemon() {
 
 void Daemon::reset_identity() {
     store_.reset();
+    if (store_service_) store_service_->reload_after_identity_reset();
 }
 
 void Daemon::provision_gsa() {
@@ -1187,9 +1764,7 @@ void Daemon::provision_gsa() {
         {"X-Apple-I-Client-Time", utc_time(now)},
         {"X-Apple-I-TimeZone", "UTC"},
         {"X-Apple-Locale", "en_US"}};
-    if (!current.serial_number.empty()) {
-        headers["X-Apple-I-SRL-NO"] = current.serial_number;
-    }
+    // Serial is aligned with the NAC identity and sent on auth/iCloud requests.
     auto request = [&](std::string method, std::string url, std::string body = {}) {
         TransportRequest value;
         value.method = std::move(method);
@@ -1286,7 +1861,8 @@ std::string Daemon::error_json(std::string_view message) const {
 
 HttpResponse Daemon::health_response(bool nac_listener) const {
     if (nac_listener) {
-        std::string body = "{\"ok\":true,\"ready\":" +
+        std::string body = "{\"ok\":true,\"version\":" + json_string(daemon_version) +
+                           ",\"nac_ready\":" +
                            json_bool(nac_ready_.load(std::memory_order_relaxed)) +
                            ",\"binary_cached\":" + json_bool(store_.apple_account_cached()) +
                            ",\"session_ready\":" +
@@ -1294,13 +1870,28 @@ HttpResponse Daemon::health_response(bool nac_listener) const {
         return json_response(200, std::move(body));
     }
     const auto& identity = store_.identity();
+    const auto st = store_service_ ? store_service_->health_stats() : StoreService::HealthStats{};
+    const bool fp_avail = fairplay_service_ && fairplay_service_->available();
     std::string body = "{\"ok\":true,\"version\":" + json_string(daemon_version) +
+                       ",\"apple_auth_version\":" + json_string(apple_auth::version()) +
                        ",\"provisioned\":" + json_bool(store_.gsa_profile_valid()) +
-                       ",\"gsa_hits\":" + std::to_string(gsa_hits()) +
+                       ",\"store_provisioned\":" + json_bool(st.store_provisioned) +
+                       ",\"sap_ready\":" + json_bool(st.sap_ready) +
+                       ",\"configurator_authenticated\":" + json_bool(st.configurator_authenticated) +
+                       ",\"fairplay_available\":" + json_bool(fp_avail) +
                        ",\"nac_ready\":" + json_bool(nac_ready()) +
                        ",\"device_id\":" + json_string(identity.device_id) +
+                       ",\"serial_number\":" + json_string(identity.serial_number) +
+                       ",\"hardware_hex\":" + json_string(identity.hardware_hash) +
+                       ",\"store_guid\":" + json_string(identity.store_guid) +
                        ",\"routing_info\":" + json_string(identity.routing_info) +
-                       ",\"serial_number\":" + json_string(identity.serial_number) + "}";
+                       ",\"gsa_hits\":" + std::to_string(gsa_hits()) +
+                       ",\"store_hits\":" + std::to_string(st.store_hits) +
+                       ",\"md_hits\":" + std::to_string(st.md_hits) +
+                       ",\"md_profiles\":" + std::to_string(st.md_profiles) +
+                       ",\"kbsync_hits\":" + std::to_string(st.kbsync_hits) +
+                       ",\"sap_hits\":" + std::to_string(st.sap_hits) +
+                       ",\"cfg_hits\":" + std::to_string(st.cfg_hits) + "}";
     return json_response(200, std::move(body));
 }
 
@@ -1314,22 +1905,30 @@ std::map<std::string, std::string> Daemon::anisette_headers() {
     const auto profile = apple_auth::Profile::import_file(profile_bytes, hardware, "adi.pb");
     const auto& identity = store_.identity();
     const auto now = unix_time();
+    const std::string rinfo =
+        (identity.routing_info.empty() || identity.routing_info == "0") ? "17106176" : identity.routing_info;
     return {
         {"X-Apple-I-MD", profile.otp_header(apple_auth::time_counter(now))},
         {"X-Apple-I-MD-M", profile.machine_id_header()},
-        {"X-Apple-I-MD-RINFO", identity.routing_info},
+        {"X-Apple-I-MD-RINFO", rinfo},
         {"X-Apple-I-MD-LU", identity.local_user_hash},
         {"X-Mme-Device-Id", identity.device_id},
         {"X-MMe-Client-Info", identity.client_info},
+        {"X-Idroid-GSA-Device-Id", identity.device_id},
+        {"X-Idroid-GSA-Client-Info", identity.client_info},
         {"X-Apple-I-SRL-NO", identity.serial_number},
         {"X-Apple-I-TimeZone", identity.timezone},
         {"X-Apple-Locale", identity.locale},
         {"X-Apple-I-Client-Time", utc_time(now)}};
 }
 
-HttpResponse Daemon::root_response() {
+HttpResponse Daemon::root_response(bool force_reprovision) {
     std::map<std::string, std::string> headers;
     try {
+        if (force_reprovision) {
+            std::lock_guard lock(state_mutex_);
+            store_.clear_gsa_profile();
+        }
         headers = anisette_headers();
     } catch (const std::exception&) {
         return json_response(503, error_json("GSA provisioning unavailable"));
@@ -1337,11 +1936,19 @@ HttpResponse Daemon::root_response() {
     HttpResponse response;
     response.status = 200;
     response.headers = headers;
+    const std::string& mid = headers["X-Apple-I-MD-M"];
+    const std::string& otp = headers["X-Apple-I-MD"];
+    std::uint64_t rinfo_num = 17106176;
+    const std::string& rinfo_str = headers["X-Apple-I-MD-RINFO"];
+    (void)std::from_chars(rinfo_str.data(), rinfo_str.data() + rinfo_str.size(), rinfo_num);
     std::string body = "{\"ok\":true,\"provisioned\":true";
     for (const auto& [key, value] : headers) {
         body += ',' + json_string(key) + ':' + json_string(value);
     }
-    body += ",\"headers\":" + json_map(headers) + "}";
+    body += ",\"mid\":" + json_string(mid) +
+            ",\"otp\":" + json_string(otp) +
+            ",\"routing\":" + std::to_string(rinfo_num) +
+            ",\"headers\":" + json_map(headers) + "}";
     response.body = std::move(body);
     return response;
 }
@@ -1368,59 +1975,48 @@ HttpResponse Daemon::kbsync_response(std::string_view body) {
         }
     }
     if (dsid == 0) dsid = 1;
-    auto hardware = unhex(store_.identity().hardware_hash);
-    if (hardware.size() > 6) hardware.resize(6);
+    auto hardware = unhex(store_.identity().store_guid);
+    if (hardware.size() != 6) {
+        hardware = unhex(store_.identity().hardware_hash);
+        if (hardware.size() > 6) hardware.resize(6);
+    }
     std::vector<std::uint8_t> packet;
     try {
         packet = apple_auth::generate_kbsync(dsid, hardware);
     } catch (const std::exception&) {
-        packet.clear();
+        return json_response(503, error_json("KBSYNC unavailable"));
     }
-    if (packet.empty()) return json_response(503, error_json("kbSync unavailable"));
     return json_response(200, "{\"ok\":true,\"kbsync\":" + json_string(base64_encode(packet)) + "}");
 }
 
 HttpResponse Daemon::reprovision_response() {
-    const auto now = config_.monotonic_clock();
-    unsigned attempt = 0;
-    std::chrono::milliseconds delay{};
-    bool fresh = false;
+    std::chrono::milliseconds delay{0};
     {
         std::lock_guard lock(state_mutex_);
-        if (!reprovision_window_active_ ||
-            now - reprovision_window_ >= std::chrono::seconds(60)) {
+        const auto now = config_.monotonic_clock();
+        if (!reprovision_window_active_ || now - reprovision_window_ >= std::chrono::seconds(60)) {
             reprovision_window_ = now;
             reprovision_window_active_ = true;
             reprovision_calls_ = 0;
         }
-        if (reprovision_calls_ >= 6) {
-            return json_response(429, error_json("reprovision rate limit"));
-        }
-        attempt = ++reprovision_calls_;
-        if (attempt == 1) {
+        ++reprovision_calls_;
+        if (reprovision_calls_ == 1) {
             store_.clear_gsa_profile();
-            fresh = true;
+        } else if (reprovision_calls_ <= 6) {
+            delay = config_.backoff.delays[reprovision_calls_ - 2];
         } else {
-            delay = config_.backoff.delays[attempt - 2];
+            return json_response(429, error_json("reprovision rate limit reached"));
         }
     }
     if (delay.count() > 0) config_.sleeper(delay);
-    if (!store_.gsa_profile_valid()) {
-        try {
-            provision_gsa();
-        } catch (const std::exception&) {
-            return json_response(503, error_json("GSA provisioning unavailable"));
-        }
-    }
-    return json_response(200, "{\"ok\":true,\"reprovisioned\":" +
-                                  json_bool(fresh) + ",\"attempt\":" +
-                                  std::to_string(attempt) + "}");
+    return root_response(false);
 }
 
 std::vector<std::uint8_t> Daemon::absinthe_input(
     std::string_view content_type, const std::vector<std::uint8_t>& body) const {
-    if (body.empty() || body.size() > maximum_http_body) throw std::invalid_argument("empty data");
+    if (body.size() > maximum_http_body) throw std::invalid_argument("body too large");
     if (lower(std::string(content_type)).find("application/json") != std::string::npos) {
+        if (body.empty()) throw std::invalid_argument("empty data");
         const std::string text(body.begin(), body.end());
         const auto data = json_string_field(text, "data");
         if (!data) throw std::invalid_argument("missing data");
@@ -1428,6 +2024,9 @@ std::vector<std::uint8_t> Daemon::absinthe_input(
         const auto decoded = base64_decode(*data);
         if (!decoded) throw std::invalid_argument("invalid base64 data");
         return *decoded;
+    }
+    if (body.empty() && lower(std::string(content_type)).find("application/octet-stream") == std::string::npos) {
+        throw std::invalid_argument("empty data");
     }
     return body;
 }
@@ -1448,6 +2047,14 @@ HttpResponse Daemon::absinthe_response(std::string_view content_type,
         }
         session_ready_.store(true, std::memory_order_relaxed);
         nac_ready_.store(true, std::memory_order_relaxed);
+        if (lower(std::string(content_type)).find("application/octet-stream") != std::string::npos) {
+            HttpResponse raw;
+            raw.status = 200;
+            raw.content_type = "application/octet-stream";
+            raw.body.assign(reinterpret_cast<const char*>(result.signature.data()), result.signature.size());
+            raw.headers["Cache-Control"] = "no-store";
+            return raw;
+        }
         return json_response(200, "{\"ok\":true,\"signature\":" +
                                       json_string(base64_encode(result.signature)) +
                                       ",\"session_info\":" +
@@ -1464,13 +2071,86 @@ HttpResponse Daemon::route_anisette(const HttpRequest& request) {
         if (request.method != "GET") return json_response(405, error_json("method not allowed"));
         return health_response(false);
     }
-    if (path == "/") {
+    if (path == "/" || path == "/v1/anisette" || path == "/anisette") {
         if (request.method != "GET") return json_response(405, error_json("method not allowed"));
-        return root_response();
+        return root_response(false);
     }
     if (path == "/reprovision") {
+        if (request.method == "POST" || request.method == "GET") return reprovision_response();
+        return json_response(405, error_json("method not allowed"));
+    }
+    if (path == "/v1/erase") {
         if (request.method != "POST") return json_response(405, error_json("method not allowed"));
-        return reprovision_response();
+        {
+            std::lock_guard lock(state_mutex_);
+            store_.clear_gsa_profile();
+            store_.set_routing_info("0");
+        }
+        return json_response(200, "{\"ok\":true,\"erased\":true}");
+    }
+    if (path == "/store") {
+        if (request.method != "GET") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_store_amd();
+    }
+    if (path == "/store/erase") {
+        if (request.method != "POST" && request.method != "GET")
+            return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_store_erase();
+    }
+    if (path == "/store/start") {
+        if (request.method != "POST") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_store_start(request.body);
+    }
+    if (path == "/store/finish") {
+        if (request.method != "POST") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_store_finish(query, request.body);
+    }
+    if (path == "/md") {
+        if (request.method == "GET") return store_service_->handle_md_get(query);
+        if (request.method == "DELETE") return store_service_->handle_md_erase(query);
+        return json_response(405, error_json("method not allowed"));
+    }
+    if (path == "/md/erase") {
+        if (request.method != "POST" && request.method != "GET")
+            return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_md_erase(query);
+    }
+    if (path == "/md/start") {
+        if (request.method != "POST") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_md_start(query, request.body);
+    }
+    if (path == "/md/finish") {
+        if (request.method != "POST") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_md_finish(query, request.body);
+    }
+    if (path == "/kbsync" || path == "/v1/kbsync") {
+        if (request.method != "GET") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_kbsync_get(query);
+    }
+    if (path == "/v1/mescal-sign" || path == "/sign") {
+        if (request.method != "POST") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_mescal_sign(request.body);
+    }
+    if (path == "/v1/configurator/status") {
+        if (request.method != "GET") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_configurator_status();
+    }
+    if (path == "/v1/configurator/erase") {
+        if (request.method != "POST") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_configurator_erase();
+    }
+    if (path == "/v1/configurator/auth") {
+        if (request.method != "POST") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_configurator_auth(request.body);
+    }
+    if (path == "/v1/configurator/acquire") {
+        if (request.method != "POST") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_configurator_acquire(request.body);
+    }
+    if (path == "/v1/config") {
+        if (request.method == "GET") return store_service_->handle_config_get();
+        if (request.method == "POST") return store_service_->handle_config_post(request.body);
+        return json_response(405, error_json("method not allowed"));
     }
     if (path == "/v1/store/headers") {
         if (request.method != "GET") return json_response(405, error_json("method not allowed"));
@@ -1487,11 +2167,11 @@ HttpResponse Daemon::route_anisette(const HttpRequest& request) {
 HttpResponse Daemon::route_nac(const HttpRequest& request) {
     const auto [path, query] = split_target(request.target);
     (void)query;
-    if (path == "/health") {
+    if (path == "/health" || path == "/absinthe-healthz") {
         if (request.method != "GET") return json_response(405, error_json("method not allowed"));
         return health_response(true);
     }
-    if (path == "/absinthe-sign") {
+    if (path == "/absinthe-sign" || path == "/absinthe") {
         if (request.method != "POST") return json_response(405, error_json("method not allowed"));
         std::string content_type;
         if (const auto found = request.headers.find("content-type"); found != request.headers.end()) {
@@ -1500,6 +2180,11 @@ HttpResponse Daemon::route_nac(const HttpRequest& request) {
         return absinthe_response(content_type, request.body);
     }
     return json_response(404, error_json("not found"));
+}
+
+HttpResponse Daemon::route_fairplay(const HttpRequest& request) {
+    if (!fairplay_service_) return json_response(503, error_json("FairPlay service unavailable"));
+    return fairplay_service_->handle_request_for_test(request);
 }
 
 HttpResponse Daemon::route(const HttpRequest& request, bool nac_listener) {
@@ -1518,14 +2203,20 @@ HttpResponse Daemon::route(const HttpRequest& request, bool nac_listener) {
 }
 
 void Daemon::log_request(const HttpRequest& request, int status) {
-    // Deliberately omit target query strings and all headers and bodies. This keeps DSIDs,
-    // anisette values, cookies, credentials, and signing material out of the log.
     const auto [path, unused] = split_target(request.target);
     (void)unused;
-    const bool known_route = path == "/health" || path == "/" || path == "/reprovision" ||
-                             path == "/v1/store/headers" || path == "/v1/store/kbsync" ||
-                             path == "/absinthe-sign";
-    const auto safe_method = request.method == "GET" || request.method == "POST"
+    const bool known_route =
+        path == "/health" || path == "/" || path == "/v1/anisette" || path == "/anisette" ||
+        path == "/reprovision" || path == "/v1/erase" || path == "/store" ||
+        path == "/store/erase" || path == "/store/start" || path == "/store/finish" ||
+        path == "/md" || path == "/md/erase" || path == "/md/start" || path == "/md/finish" ||
+        path == "/kbsync" || path == "/v1/kbsync" || path == "/v1/mescal-sign" ||
+        path == "/sign" || path == "/v1/configurator/status" || path == "/v1/configurator/auth" ||
+        path == "/v1/configurator/acquire" || path == "/v1/configurator/erase" ||
+        path == "/v1/config" || path == "/v1/store/headers" || path == "/v1/store/kbsync" ||
+        path == "/absinthe-sign" || path == "/absinthe" || path == "/absinthe-healthz";
+    const auto safe_method = (request.method == "GET" || request.method == "POST" ||
+                              request.method == "DELETE")
                                  ? request.method
                                  : std::string("?");
     std::string event = "request method=" + safe_method +
@@ -1543,7 +2234,8 @@ int Daemon::make_listener(std::uint16_t port) const {
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
     if (inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) != 1 ||
-        bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 || listen(fd, 16) != 0) {
+        bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
+        listen(fd, 32) != 0) {
         close(fd);
         throw std::runtime_error("cannot bind loopback listener");
     }
@@ -1551,7 +2243,7 @@ int Daemon::make_listener(std::uint16_t port) const {
 }
 
 void Daemon::handle_client(int fd, bool nac_listener) {
-    timeval timeout{5, 0};
+    timeval timeout{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     const auto reject = [&](int status, std::string_view reason) {
@@ -1565,81 +2257,58 @@ void Daemon::handle_client(int fd, bool nac_listener) {
     input.reserve(8192);
     std::array<char, 4096> chunk{};
     std::size_t header_end = std::string::npos;
-    while (input.size() <= 64 * 1024) {
+    while (header_end == std::string::npos) {
         const auto count = recv(fd, chunk.data(), chunk.size(), 0);
         if (count <= 0) return;
         input.append(chunk.data(), static_cast<std::size_t>(count));
         header_end = input.find("\r\n\r\n");
-        if (header_end != std::string::npos) break;
+        if (input.size() > 65536 && header_end == std::string::npos) {
+            reject(431, "headers too large");
+            return;
+        }
     }
-    if (header_end == std::string::npos || header_end > 64 * 1024) {
+    std::istringstream lines(input.substr(0, header_end));
+    std::string request_line;
+    if (!std::getline(lines, request_line)) {
         reject(400, "malformed request");
         return;
     }
-    const auto head = input.substr(0, header_end);
-    const auto body_start = header_end + 4;
-    std::istringstream lines(head);
-    std::string line;
-    if (!std::getline(lines, line)) return;
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    std::istringstream first(line);
+    if (!request_line.empty() && request_line.back() == '\r') request_line.pop_back();
+    std::istringstream parts(request_line);
     HttpRequest request;
     std::string version;
-    if (!(first >> request.method >> request.target >> version) ||
-        (version != "HTTP/1.0" && version != "HTTP/1.1") || request.target.empty() ||
-        request.target.front() != '/' || !(first >> std::ws).eof()) {
+    if (!(parts >> request.method >> request.target >> version) || !version.starts_with("HTTP/1.")) {
         reject(400, "malformed request");
         return;
     }
     std::size_t content_length = 0;
-    bool has_content_length = false;
-    bool malformed_header = false;
+    std::string line;
     while (std::getline(lines, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) continue;
-        const auto separator = line.find(':');
-        if (separator == std::string::npos || separator == 0) {
-            malformed_header = true;
-            break;
-        }
-        auto name = lower(trim(line.substr(0, separator)));
-        auto value = trim(line.substr(separator + 1));
-        if (name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") !=
-                                std::string::npos || value.size() > 64 * 1024) {
-            malformed_header = true;
-            break;
-        }
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const auto name = lower_header_name(trim(line.substr(0, colon)));
+        const auto value = trim(line.substr(colon + 1));
         if (name == "transfer-encoding") {
-            malformed_header = true;
-            break;
+            reject(400, "chunked requests are unsupported");
+            return;
         }
         if (name == "content-length") {
-            if (has_content_length) {
-                malformed_header = true;
-                break;
-            }
             const auto parsed = std::from_chars(value.data(), value.data() + value.size(), content_length);
-            if (content_length > maximum_http_body) {
-                reject(413, "payload too large");
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() ||
+                content_length > maximum_http_body) {
+                reject(413, "request body too large");
                 return;
             }
-            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) {
-                malformed_header = true;
-                break;
-            }
-            has_content_length = true;
         }
-        request.headers[name] = std::move(value);
+        request.headers[name] = value;
     }
-    if (malformed_header) {
-        reject(400, "malformed header");
-        return;
-    }
-    if (input.size() - body_start > content_length) {
-        request.body.assign(input.begin() + static_cast<std::ptrdiff_t>(body_start),
-                            input.begin() + static_cast<std::ptrdiff_t>(body_start + content_length));
+    const auto initial_body = input.substr(header_end + 4);
+    if (initial_body.size() > content_length) {
+        request.body.assign(initial_body.begin(),
+                            initial_body.begin() + static_cast<std::ptrdiff_t>(content_length));
     } else {
-        request.body.assign(input.begin() + static_cast<std::ptrdiff_t>(body_start), input.end());
+        request.body.assign(initial_body.begin(), initial_body.end());
         while (request.body.size() < content_length) {
             const auto needed = std::min<std::size_t>(chunk.size(), content_length - request.body.size());
             const auto count = recv(fd, chunk.data(), needed, 0);
@@ -1675,8 +2344,10 @@ void Daemon::serve_listener(int fd, bool nac_listener) {
             if (errno == EINTR) continue;
             break;
         }
-        handle_client(client, nac_listener);
-        close(client);
+        std::thread([this, client, nac_listener] {
+            handle_client(client, nac_listener);
+            close(client);
+        }).detach();
     }
     shutdown(fd, SHUT_RDWR);
     close(fd);
@@ -1718,11 +2389,21 @@ int Daemon::serve() {
             throw;
         }
     }
+    if (fairplay_service_ && config_.fairplay_port != 0) {
+        if (!fairplay_service_->start()) {
+            if (nac >= 0) close(nac);
+            close(anisette);
+            anisette_fd_.store(-1, std::memory_order_relaxed);
+            nac_fd_.store(-1, std::memory_order_relaxed);
+            throw std::runtime_error("cannot start FairPlay listener");
+        }
+    }
     std::thread anisette_thread([this, anisette] { serve_listener(anisette, false); });
     std::thread nac_thread;
     if (nac >= 0) nac_thread = std::thread([this, nac] { serve_listener(nac, true); });
     anisette_thread.join();
     stopping_.store(true, std::memory_order_relaxed);
+    if (fairplay_service_) fairplay_service_->stop();
     if (nac_thread.joinable()) {
         if (nac_fd_.load(std::memory_order_relaxed) >= 0) {
             shutdown(nac_fd_.load(std::memory_order_relaxed), SHUT_RDWR);
@@ -1738,6 +2419,7 @@ void Daemon::stop() noexcept {
     const int nac = nac_fd_.exchange(-1, std::memory_order_relaxed);
     if (anisette >= 0) shutdown(anisette, SHUT_RDWR);
     if (nac >= 0) shutdown(nac, SHUT_RDWR);
+    if (fairplay_service_) fairplay_service_->stop();
 }
 
 } // namespace idroid::appleauth

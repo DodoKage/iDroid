@@ -92,6 +92,10 @@ int idroid_nac_port(void) {
     return idroid_auth_port_from_env("IDROID_APPLE_NAC_PORT", IDROID_NAC_DEFAULT_PORT);
 }
 
+int idroid_fairplay_port(void) {
+    return idroid_auth_port_from_env("IDROID_APPLE_FAIRPLAY_PORT", IDROID_FAIRPLAY_DEFAULT_PORT);
+}
+
 static int deadline_remaining(int64_t deadline) {
     int64_t remaining = deadline - monotonic_milliseconds();
     if (remaining <= 0) return 0;
@@ -1202,14 +1206,23 @@ int idroid_auth_is_auth_proc(const char *process_name) {
 int idroid_auth_is_store_proc(const char *process_name) {
     static const char *const store[] = {
         "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
-        "storekitd", "jetpackassetd"
+        "storekitd", "jetpackassetd", "MobileStore", "Weather", "weatherd",
+        "WeatherWidget", "Stocks", "Music"
     };
     if (idroid_auth_is_denied_proc(process_name)) return 0;
     return process_name_matches(process_name, store, sizeof(store) / sizeof(store[0]));
 }
 
+int idroid_auth_is_install_proc(const char *process_name) {
+    static const char *const install[] = {"installd"};
+    if (idroid_auth_is_denied_proc(process_name)) return 0;
+    return process_name_matches(process_name, install, sizeof(install) / sizeof(install[0]));
+}
+
 int idroid_auth_process_allowed(const char *process_name) {
-    return idroid_auth_is_auth_proc(process_name) || idroid_auth_is_store_proc(process_name);
+    return idroid_auth_is_auth_proc(process_name) ||
+           idroid_auth_is_store_proc(process_name) ||
+           idroid_auth_is_install_proc(process_name);
 }
 
 int idroid_auth_is_apple_auth_host(const char *host) {
