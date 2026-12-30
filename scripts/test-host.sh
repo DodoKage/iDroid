@@ -74,6 +74,7 @@ HOST_TESTS="
   procsignaltest
   airdropenvtest
   appleauthenvtest
+  appleauthprotocoltest
   waittest
   rlimittest
   socktest
@@ -269,6 +270,10 @@ if [ -x "$CXX" ]; then
     # shellcheck disable=SC2086
     spawn "$CXX" $KFLAGS -c "kernel/$k.cpp" -o "$OBJ/$k.o"
   done
+  # Keep the C object out of the wildcard used by link_syscall_test.
+  mkdir -p "$OBJ/appleauth"
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=c11 -O2 \
+    -c guest/appleauth/auth_protocol.c -o "$OBJ/appleauth/protocol.o"
   wait_pool
   link_test() {
     out="$1"; shift
@@ -376,6 +381,7 @@ if [ -x "$CXX" ]; then
   link_test logtest        tests/host/logtest.cpp "$OBJ/log.o"
   link_test displaysockettest tests/host/displaysockettest.cpp
   link_test regiontest     tests/host/regiontest.cpp
+  link_test appleauthprotocoltest tests/host/appleauthprotocoltest.cpp "$OBJ/appleauth/protocol.o"
   link_test akstest        tests/host/akstest.cpp
   link_test akscryptotest  tests/host/akscryptotest.cpp
   link_test acmtest        tests/host/acmtest.cpp
@@ -690,6 +696,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/regiontest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/regiontest.cpp -o build/host/regiontest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/appleauthprotocoltest ]; then
+  "${CC_HOST:-cc}" -std=c11 -O2 -pthread -c guest/appleauth/auth_protocol.c -o "$OBJ/protocol.o"
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -pthread tests/host/appleauthprotocoltest.cpp \
+    "$OBJ/protocol.o" -o build/host/appleauthprotocoltest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/akstest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
