@@ -6330,6 +6330,23 @@ static void hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp,
                   NSDictionary* dd = (NSDictionary*)pd[@"dialog"];
                   id dt = dd[@"explanation"] ?: dd[@"message"] ?: dd[@"title"];
                   if ([dt isKindOfClass:[NSString class]]) dlgTitle = (NSString*)dt;
+                  if (failType == 5001) {
+                    id okAct = dd[@"okButtonAction"] ?: dd[@"okButton"];
+                    NSString* okKeys = [okAct isKindOfClass:[NSDictionary class]] ? join_key_names((NSDictionary*)okAct) : @"none";
+                    NSString* okKind = ([okAct isKindOfClass:[NSDictionary class]] && [((NSDictionary*)okAct)[@"kind"] isKindOfClass:[NSString class]])
+                        ? ((NSDictionary*)okAct)[@"kind"] : @"none";
+                    NSString* okSub = ([okAct isKindOfClass:[NSDictionary class]] && [((NSDictionary*)okAct)[@"subtarget"] isKindOfClass:[NSString class]])
+                        ? ((NSDictionary*)okAct)[@"subtarget"] : @"none";
+                    NSURL* okUrl = ([okAct isKindOfClass:[NSDictionary class]] && [((NSDictionary*)okAct)[@"url"] isKindOfClass:[NSString class]])
+                        ? [NSURL URLWithString:((NSDictionary*)okAct)[@"url"]] : nil;
+                    logf("StoreResp5001 dialog keys=[%s] okKeys=[%s] okKind=%s okSub=%s okHost=%s okPath=%s",
+                         join_key_names(dd).UTF8String ?: "none",
+                         okKeys.UTF8String ?: "none",
+                         okKind.UTF8String ?: "none",
+                         okSub.UTF8String ?: "none",
+                         okUrl.host.UTF8String ?: "none",
+                         okUrl.path.UTF8String ?: "none");
+                  }
                 }
                 if ([pd[@"customerMessage"] isKindOfClass:[NSString class]]) custMsg = pd[@"customerMessage"];
                 id sfBody = pd[@"storeFront"];
@@ -6935,15 +6952,22 @@ static id hook_ams_fin_dlg_action(id self, SEL _cmd, id buttonDict, id title) {
       NSString* inferred = infer_account_subtarget_for_url(uStr);
       if (inferred.length > 0) {
         id curSub = bd[@"subtarget"];
+        id curKind = bd[@"kind"];
         bool needSub = ![curSub isKindOfClass:[NSString class]] ||
                        ![(NSString*)curSub hasPrefix:@"account"];
+        bool needKind = [curKind isKindOfClass:[NSString class]] &&
+                        [(NSString*)curKind isEqualToString:@"OpenURL"];
         NSString* alignedUrl = align_serial_in_url_string(uStr);
         bool needUrl = (alignedUrl != uStr && ![alignedUrl isEqualToString:uStr]);
-        if (needSub || needUrl) {
+        if (needSub || needKind || needUrl) {
           NSMutableDictionary* m = [bd mutableCopy];
           if (needSub) {
             m[@"subtarget"] = inferred;
             restoredSub = inferred;
+          }
+          if (needKind) {
+            m[@"kind"] = @"Goto";
+            if (!restoredSub) restoredSub = inferred;
           }
           if (needUrl) {
             m[@"url"] = alignedUrl;
@@ -6997,6 +7021,176 @@ static id hook_ams_fin_deeplink(id self, SEL _cmd, id urlObj, id taskInfo,
          query_key_names_only(outUrl).UTF8String ?: "none");
   }
   return out;
+}
+
+// Apple's 2026 App Store bag omits legacy `commerce-ui-urls/url-patterns`, while explicitly
+// excluding `/account/convert` from `v2-url-patterns`. Without `url-patterns`, AppStore's
+// FinancePageBuilder (`commerce-ui-urls/url-patterns`) has zero regexes and AMSURLParser
+// returns "URL Type Not Found" for `convertWizard`, causing AppStore to fall into
+// `redirectAndRefetchActionIfPossible` -> GET convertWizard -> AMSErrorDomain:305 (srv=5002).
+// Inject legacy finance patterns whenever `commerce-ui-urls` lacks `url-patterns` so AppStore
+// routes `convertWizard` / `signupWizard` / `/account/convert` to FlowAction("finance")
+// (SKAccountPageViewController / StoreKitUIService).
+static NSArray<NSString*>* legacy_finance_url_patterns() {
+  static NSArray<NSString*>* pats = nil;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    pats = @[
+      @"WebObjects/MZFinance[.]woa/wa/(?:com[.]apple[.]jingle[.]app[.]finance[.]DirectAction/)?(?:convert|signup)Wizard",
+      @"finance-app[.]itunes[.]apple[.]com/account/convert"
+    ];
+  });
+  return pats;
+}
+
+static id inject_commerce_url_patterns_in_bag(id dictObj, const char* tag) {
+  if (![dictObj isKindOfClass:[NSDictionary class]]) return dictObj;
+  NSDictionary* d = (NSDictionary*)dictObj;
+  id comm = d[@"commerce-ui-urls"];
+  if (![comm isKindOfClass:[NSDictionary class]]) return dictObj;
+  NSDictionary* cd = (NSDictionary*)comm;
+  id cur = cd[@"url-patterns"];
+  if ([cur isKindOfClass:[NSArray class]] && [(NSArray*)cur count] > 0) return dictObj;
+  NSMutableDictionary* mc = [cd mutableCopy];
+  mc[@"url-patterns"] = legacy_finance_url_patterns();
+  NSMutableDictionary* md = [d mutableCopy];
+  md[@"commerce-ui-urls"] = [mc copy];
+  static std::atomic<int> s_bag_logged{0};
+  if (s_bag_logged.fetch_add(1, std::memory_order_relaxed) < 3) {
+    logf("AMSBag(%s) injected commerce-ui-urls/url-patterns (2 patterns)", tag ? tag : "?");
+  }
+  return [md copy];
+}
+
+static id (*orig_bag_frozen_data)(id, SEL) = nullptr;
+static id hook_bag_frozen_data(id self, SEL _cmd) {
+  id r = orig_bag_frozen_data ? orig_bag_frozen_data(self, _cmd) : nil;
+  return inject_commerce_url_patterns_in_bag(r, "frozen.data");
+}
+
+static id (*orig_bag_frozen_dict)(id, SEL) = nullptr;
+static id hook_bag_frozen_dict(id self, SEL _cmd) {
+  id r = orig_bag_frozen_dict ? orig_bag_frozen_dict(self, _cmd) : nil;
+  return inject_commerce_url_patterns_in_bag(r, "frozen.dict");
+}
+
+static id (*orig_bag_loadres_data)(id, SEL) = nullptr;
+static id hook_bag_loadres_data(id self, SEL _cmd) {
+  id r = orig_bag_loadres_data ? orig_bag_loadres_data(self, _cmd) : nil;
+  return inject_commerce_url_patterns_in_bag(r, "loadRes.data");
+}
+
+static id (*orig_bag_netres_data)(id, SEL) = nullptr;
+static id hook_bag_netres_data(id self, SEL _cmd) {
+  id r = orig_bag_netres_data ? orig_bag_netres_data(self, _cmd) : nil;
+  return inject_commerce_url_patterns_in_bag(r, "netRes.data");
+}
+
+static id (*orig_bag_snap_dict)(id, SEL) = nullptr;
+static id hook_bag_snap_dict(id self, SEL _cmd) {
+  id r = orig_bag_snap_dict ? orig_bag_snap_dict(self, _cmd) : nil;
+  return inject_commerce_url_patterns_in_bag(r, "snap.dict");
+}
+
+static bool bag_val_is_legacy_url_patterns(id bagVal) {
+  if (!bagVal || ![bagVal respondsToSelector:sel_registerName("key")]) return false;
+  id k = ((id (*)(id, SEL))objc_msgSend)(bagVal, sel_registerName("key"));
+  return [k isKindOfClass:[NSString class]] &&
+         [(NSString*)k isEqualToString:@"commerce-ui-urls/url-patterns"];
+}
+
+static id (*orig_bagval_err)(id, SEL, NSError* __autoreleasing*) = nullptr;
+static id hook_bagval_err(id self, SEL _cmd, NSError* __autoreleasing* error) {
+  id r = orig_bagval_err ? orig_bagval_err(self, _cmd, error) : nil;
+  if (bag_val_is_legacy_url_patterns(self) &&
+      (![r isKindOfClass:[NSArray class]] || [(NSArray*)r count] == 0)) {
+    if (error) *error = nil;
+    static std::atomic<int> s_bv_sync_log{0};
+    if (s_bv_sync_log.fetch_add(1, std::memory_order_relaxed) < 3) {
+      logf("AMSBagValue(sync) served commerce-ui-urls/url-patterns fallback");
+    }
+    return legacy_finance_url_patterns();
+  }
+  return r;
+}
+
+static void (*orig_bagval_comp)(id, SEL, void (^)(id, NSString*, NSError*)) = nullptr;
+static void hook_bagval_comp(id self, SEL _cmd, void (^completion)(id, NSString*, NSError*)) {
+  if (!orig_bagval_comp) return;
+  if (!completion || !bag_val_is_legacy_url_patterns(self)) {
+    orig_bagval_comp(self, _cmd, completion);
+    return;
+  }
+  void (^cb)(id, NSString*, NSError*) = [completion copy];
+  orig_bagval_comp(self, _cmd, ^(id val, NSString* ds, NSError* err) {
+    if (![val isKindOfClass:[NSArray class]] || [(NSArray*)val count] == 0) {
+      static std::atomic<int> s_bv_async_log{0};
+      if (s_bv_async_log.fetch_add(1, std::memory_order_relaxed) < 3) {
+        logf("AMSBagValue(async) served commerce-ui-urls/url-patterns fallback");
+      }
+      cb(legacy_finance_url_patterns(), ds, nil);
+      return;
+    }
+    cb(val, ds, err);
+  });
+}
+
+// Ensure ?action=account&url=<wizard> deep links also carry originalUrl=<wizard> for
+// AppStore FallbackActionBuilder, and log all Store AMSOpenURL dispatches (zero PII).
+static NSURL* normalize_account_open_url(NSURL* url, const char* tag) {
+  if (![url isKindOfClass:[NSURL class]]) return url;
+  NSString* s = url.absoluteString;
+  if (s.length == 0) return url;
+  NSURLComponents* c = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+  NSString* actionVal = nil;
+  NSString* urlParam = nil;
+  bool hasOrigUrl = false;
+  if (c && c.queryItems.count > 0) {
+    for (NSURLQueryItem* qi in c.queryItems) {
+      if ([qi.name isEqualToString:@"action"]) actionVal = qi.value;
+      else if ([qi.name isEqualToString:@"url"]) urlParam = qi.value;
+      else if ([qi.name isEqualToString:@"originalUrl"]) hasOrigUrl = true;
+    }
+  }
+  NSURL* out = url;
+  if ([actionVal isEqualToString:@"account"] && urlParam.length > 0 && !hasOrigUrl && c) {
+    NSMutableArray<NSURLQueryItem*>* items = [c.queryItems mutableCopy];
+    [items addObject:[NSURLQueryItem queryItemWithName:@"originalUrl" value:urlParam]];
+    c.queryItems = items;
+    if (c.URL) out = c.URL;
+  }
+  NSString* hostLow = url.host.lowercaseString ?: @"";
+  NSString* schemeLow = url.scheme.lowercaseString ?: @"";
+  if ([hostLow containsString:@"itunes.apple.com"] ||
+      [schemeLow hasPrefix:@"itms-apps"] ||
+      [actionVal isEqualToString:@"account"]) {
+    logf("AMSOpenURL(%s) scheme=%s host=%s path=%s qkeys=[%s] addedOrig=%d",
+         tag ? tag : "?",
+         out.scheme.UTF8String ?: "none",
+         out.host.UTF8String ?: "",
+         out.path.UTF8String ?: "/",
+         query_key_names_only(out).UTF8String ?: "none",
+         (out != url) ? 1 : 0);
+  }
+  return out;
+}
+
+typedef id (*ams_openurl_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
+    __attribute__((ns_returns_retained));
+static ams_openurl_init_fn_t orig_ams_openurl_init = nullptr;
+__attribute__((ns_returns_retained))
+static id hook_ams_openurl_init(__attribute__((ns_consumed)) id self, SEL _cmd,
+                                id urlObj, id clientInfo, id bag) {
+  id effUrl = [urlObj isKindOfClass:[NSURL class]]
+      ? normalize_account_open_url((NSURL*)urlObj, "init") : urlObj;
+  return orig_ams_openurl_init ? orig_ams_openurl_init(self, _cmd, effUrl, clientInfo, bag) : nil;
+}
+
+static void (*orig_ams_open_std_url)(id, SEL, id) = nullptr;
+static void hook_ams_open_std_url(id self, SEL _cmd, id urlObj) {
+  id effUrl = [urlObj isKindOfClass:[NSURL class]]
+      ? normalize_account_open_url((NSURL*)urlObj, "std") : urlObj;
+  if (orig_ams_open_std_url) orig_ams_open_std_url(self, _cmd, effUrl);
 }
 
 static void (*orig_skui_acct_load_url)(id, SEL, id, id) = nullptr;
@@ -7754,6 +7948,15 @@ void install_all_hooks() {
                          (IMP)hook_ams_fin_deeplink, (IMP*)&orig_ams_fin_deeplink);
     added += hook_method("ServiceAccountPageViewController", "loadURL:withCompletionBlock:", false,
                          (IMP)hook_skui_acct_load_url, (IMP*)&orig_skui_acct_load_url);
+    added += hook_method("AMSBagFrozenDataSource", "data", false, (IMP)hook_bag_frozen_data, (IMP*)&orig_bag_frozen_data);
+    added += hook_method("AMSBagFrozenDataSource", "dictionary", false, (IMP)hook_bag_frozen_dict, (IMP*)&orig_bag_frozen_dict);
+    added += hook_method("AMSBagDataSourceLoadResult", "data", false, (IMP)hook_bag_loadres_data, (IMP*)&orig_bag_loadres_data);
+    added += hook_method("AMSBagNetworkTaskResult", "data", false, (IMP)hook_bag_netres_data, (IMP*)&orig_bag_netres_data);
+    added += hook_method("AMSSnapshotBag", "dictionary", false, (IMP)hook_bag_snap_dict, (IMP*)&orig_bag_snap_dict);
+    added += hook_method("AMSBagValue", "valueWithError:", false, (IMP)hook_bagval_err, (IMP*)&orig_bagval_err);
+    added += hook_method("AMSBagValue", "valueWithCompletion:", false, (IMP)hook_bagval_comp, (IMP*)&orig_bagval_comp);
+    added += hook_method("AMSOpenURL", "initWithURL:clientInfo:bag:", false, (IMP)hook_ams_openurl_init, (IMP*)&orig_ams_openurl_init);
+    added += hook_method("AMSOpenURL", "openStandardURL:", true, (IMP)hook_ams_open_std_url, (IMP*)&orig_ams_open_std_url);
 
     // accountsd iTunes Store account type init + auth tracing + AppleAccount sign-out/renewal guards
     if (g_is_accountsd) {
