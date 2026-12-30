@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #ifndef _POSIX_C_SOURCE
+#if defined(__APPLE__)
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 #endif
 
 #include "auth_protocol.h"

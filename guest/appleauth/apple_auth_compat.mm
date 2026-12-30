@@ -97,29 +97,29 @@ static SEL idroid_original_selector(SEL selector) {
 }
 
 static BOOL idroid_add_swizzle(Class target, SEL selector, IMP replacement, BOOL class_method) {
+    Class target_cls;
     Method method;
-    Method alias_method;
     SEL alias;
+    IMP original_imp;
     const char *types;
     if (target == Nil || selector == NULL || replacement == NULL) return NO;
-    method = class_method ? class_getClassMethod(target, selector) :
-                            class_getInstanceMethod(target, selector);
+    target_cls = class_method ? object_getClass((id)target) : target;
+    if (target_cls == Nil) return NO;
+    method = class_getInstanceMethod(target_cls, selector);
     if (method == NULL) return NO;
     alias = idroid_original_selector(selector);
     if (alias == NULL) return NO;
+    original_imp = method_getImplementation(method);
+    if (original_imp == replacement) return NO;
     types = method_getTypeEncoding(method);
-    if (class_method) {
-        Class meta = object_getClass((id)target);
-        if (class_getClassMethod(target, alias) != NULL) return NO;
-        if (!class_addMethod(meta, alias, method_getImplementation(method), types)) return NO;
-        alias_method = class_getClassMethod(target, alias);
-    } else {
-        if (class_getInstanceMethod(target, alias) != NULL) return NO;
-        if (!class_addMethod(target, alias, method_getImplementation(method), types)) return NO;
-        alias_method = class_getInstanceMethod(target, alias);
+    /* Store the original IMP under a per-selector alias on target_cls itself;
+     * class_addMethod fails cleanly if this class was already swizzled. */
+    if (!class_addMethod(target_cls, alias, original_imp, types)) return NO;
+    /* Install replacement on target_cls without mutating an inherited method
+     * on a superclass. */
+    if (!class_addMethod(target_cls, selector, replacement, types)) {
+        method_setImplementation(method, replacement);
     }
-    if (alias_method == NULL) return NO;
-    method_exchangeImplementations(method, alias_method);
     return YES;
 }
 
@@ -455,6 +455,14 @@ static void idroid_AKNative_legacy(id self, SEL selector, NSString *dsid,
 static void idroid_AKNative_attestation(id self, SEL selector, id request_data,
                                         idroid_object_completion_t completion) {
     (void)self; (void)selector; (void)request_data;
+    id attestation = idroid_make_attestation_data();
+    if (completion != nil) completion(attestation, attestation == nil ? idroid_protocol_error(@"BAA attestation unavailable") : nil);
+}
+
+static void idroid_AKProvision_attestationDevice(id self, SEL selector, id device,
+                                                 id request_data,
+                                                 idroid_object_completion_t completion) {
+    (void)self; (void)selector; (void)device; (void)request_data;
     id attestation = idroid_make_attestation_data();
     if (completion != nil) completion(attestation, attestation == nil ? idroid_protocol_error(@"BAA attestation unavailable") : nil);
 }
@@ -1021,7 +1029,7 @@ static const idroid_hook_spec_t kHooks[] = {
     {"AKAnisetteProvisioningService", "legacyAnisetteDataForDSID:device:completion:", (IMP)idroid_AKProvision_legacy, NO},
     {"AKAnisetteProvisioningService", "legacyAnisetteDataForContext:DSID:withCompletion:", (IMP)idroid_AKProvision_legacyContext, NO},
     {"AKAnisetteProvisioningService", "attestationDataForRequestData:completion:", (IMP)idroid_AKNative_attestation, NO},
-    {"AKAnisetteProvisioningService", "attestationDataForDevice:withRequest:completion:", (IMP)idroid_AKNative_attestation, NO},
+    {"AKAnisetteProvisioningService", "attestationDataForDevice:withRequest:completion:", (IMP)idroid_AKProvision_attestationDevice, NO},
 
     {"AKAnisetteProvisioningController", "anisetteDataWithError:", (IMP)idroid_AKController_anisetteError, NO},
     {"AKAnisetteProvisioningController", "anisetteDataWithCompletion:", (IMP)idroid_AKController_anisetteCompletion, NO},
