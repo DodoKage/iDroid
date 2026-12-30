@@ -7952,9 +7952,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         inband_out = static_cast<uint32_t>(plain.size());
         obytes.assign(plain.begin(), plain.end());
         aks::crypto::secure_zero(plain.data(), plain.size());
-      } else if (cls == "AppleKeyStore" && (selector == 17 || selector == 35)) {
+      } else if (cls == "AppleKeyStore" && (selector == 17 || selector == 35 || selector == 142)) {
         // selector 35 (aks_get_extended_device_state) is read by SpringBoard's MobileKeyBag
-        // (-[SBFMobileKeyBag _queue_aksDeviceState]) with the same parser as 17; zeros parse as
+        // (-[SBFMobileKeyBag _queue_aksDeviceState]), and selector 142 (kSelInternalState) by
+        // AppleKeyStore.framework on macOS 27, all with the same parser as 17; zeros parse as
         // sls 0, which SpringBoard takes for a device with a passcode, and cancelling Settings >
         // General > Shut Down then shows the passcode keypad.
         // aks_get_device_state(handle) returns a DER SET of key/value SEQUENCEs.
@@ -7968,6 +7969,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
+      } else if (cls == "AppleKeyStore" && selector == 150) {
+        // kSelSystemCapability is a zero-argument capability probe on macOS 27.
+        if (!scalars.empty() || !inband.empty()) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        scalar_out = 0;
+        inband_out = 0;
       } else if (cls == "AppleKeyStore" && selector == 43) {
         // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
         // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.

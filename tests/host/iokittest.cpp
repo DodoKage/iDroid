@@ -2974,8 +2974,8 @@ static void test_apfs_space_info() {
   expect("iSC volume's size", number("fs_size") == uint64_t{512} << 20, 1);
 }
 
-// AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
-// SpringBoard) answer the same DER set, sls = 3: a device without a passcode.
+// AppleKeyStore selectors 17, 35 and 142 answer the same DER set, sls = 3: a device without a
+// passcode. Selector 150 is the zero-argument system capability probe used by macOS 27.
 static void test_keystore() {
   std::string match, type;
   putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
@@ -3001,13 +3001,40 @@ static void test_keystore() {
     put64(req, 0);  // ool_out
     return ask(2865, static_cast<uint32_t>(conn), req, payload, mig::Kobj::kIoConnect);
   };
+  auto capability = [&](const std::vector<uint64_t>& scalars, const void* input, size_t input_size,
+                        uint32_t inband_out, uint32_t scalar_out, std::string* payload) {
+    std::string req;
+    put32(req, 150);
+    put32(req, static_cast<uint32_t>(scalars.size()));
+    for (uint64_t scalar : scalars) put64(req, scalar);
+    putInband(req, input, input_size);
+    put64(req, 0);  // ool_input
+    put64(req, 0);  // ool_input_size
+    put32(req, inband_out);
+    put32(req, scalar_out);
+    put64(req, 0);  // ool_addr
+    put64(req, 0);  // ool_out
+    return ask(2865, static_cast<uint32_t>(conn), req, payload, mig::Kobj::kIoConnect);
+  };
   const std::string sls("\x31\x0a\x30\x08\x0c\x03sls\x02\x01\x03", 12);
-  std::string p17, p35;
+  std::string p17, p35, p142;
   expect("AppleKeyStore device state", call(17, 64, &p17), 0);
   expect("AppleKeyStore device state is sls=3", inbandFrom(p17) == sls, 1);
   expect("AppleKeyStore extended device state", call(35, 4096, &p35), 0);
   expect("AppleKeyStore extended device state is sls=3", inbandFrom(p35) == sls, 1);
-  expect("AppleKeyStore selectors 17 and 35 reply alike", inbandFrom(p17) == inbandFrom(p35), 1);
+  expect("AppleKeyStore internal state", call(142, 64, &p142), 0);
+  expect("AppleKeyStore internal state is sls=3", inbandFrom(p142) == sls, 1);
+  expect("AppleKeyStore state selectors reply alike",
+         inbandFrom(p17) == inbandFrom(p35) && inbandFrom(p17) == inbandFrom(p142), 1);
+  std::string p150;
+  expect("AppleKeyStore system capability", capability({}, nullptr, 0, 64, 4, &p150), 0);
+  expect("AppleKeyStore system capability has zero outputs",
+         p150.size() == 16 && inbandFrom(p150).empty() && u32At(p150, 4) == 0, 1);
+  const uint8_t bad_input = 1;
+  expect("AppleKeyStore system capability rejects input scalar",
+         capability({1}, nullptr, 0, 0, 0, nullptr), static_cast<int32_t>(0xe00002c2));
+  expect("AppleKeyStore system capability rejects input structure",
+         capability({}, &bad_input, sizeof bad_input, 0, 0, nullptr), static_cast<int32_t>(0xe00002c2));
 }
 
 static void test_surface_copyout() {
