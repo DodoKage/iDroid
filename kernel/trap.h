@@ -8,6 +8,7 @@
 //   0               indirect BSD syscall, number in x0, arguments from x1
 //   positive        BSD syscall; on error PSTATE.C is set and x0 = errno
 #pragma once
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,9 @@
 
 namespace idroid {
 struct ThreadHost;
+namespace darwin {
+struct stat64_;
+}
 namespace proc {
 struct ResponsibleProcess;
 }
@@ -142,6 +146,8 @@ void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
 void record_dir_path(int32_t fsid, uint64_t ino, const char* guest_path);
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
+// The real name of a file by volume and inode: fsgetpath's answer (path::g_path_of_id).
+bool path_of_id(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap,
                      const char* stale = nullptr);
 
@@ -257,6 +263,10 @@ bool identity_matches(int32_t fsid, const char* host_path);
 // fsid itself otherwise.
 int32_t joined_dev(int32_t fsid);
 int32_t volume_dev(int fd);
+// What the guest's stat tells of the file at host_path (bsd.cpp), from the host's `st` of it:
+// the guest's owner, mode, flags and times, and the device of its volume. fd: the file opened
+// by this process, or -1.
+darwin::stat64_ stat_of_file(const char* host_path, struct stat st, int fd = -1, bool follow = true);
 Sys quarantine_file(uint32_t call, uint64_t arg);
 Sys unlink_file(const char* name);
 Sys rename_files(const char* from, const char* to, unsigned flags);
@@ -306,6 +316,9 @@ int fchmod_extended(int held, uint32_t uid, uint32_t gid, int32_t mode, const vo
 // POSIX named semaphores (bsd_fs.cpp).
 Sys named_sem_open(const char* name, int oflag, uint32_t value);
 Sys freadlink(int fd, uint64_t buf, size_t cap);
+// fsync, fdatasync (data_only) and fcntl's F_FULLFSYNC and F_BARRIERFSYNC: the file is on the
+// host's disk when this returns. SQLite and whoever saves a document count on that order.
+Sys file_sync(int fd, bool data_only);
 Sys named_sem_unlink(const char* name);
 
 // APFS fsctl/ffsctl handlers, path getattrlist, and fd setattrlist (bsd_fs.cpp).
