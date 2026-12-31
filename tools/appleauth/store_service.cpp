@@ -2,6 +2,8 @@
 
 #include "store_service.hpp"
 
+#include "fairplay_enroll.hpp"
+
 #include <apple_auth/store_core.hpp>
 
 #include "core/crypto.h"
@@ -405,8 +407,14 @@ StoreService::StoreService(std::filesystem::path state_dir,
       identity_store_(identity_store),
       transport_(std::move(transport)),
       logger_(logger) {
-    std::lock_guard lock(mutex_);
-    load_saved_state_locked();
+    {
+        std::lock_guard lock(mutex_);
+        load_saved_state_locked();
+    }
+    {
+        std::lock_guard fp_lock(fp_enroll_mu_);
+        load_fp_enroll_state_locked();
+    }
 }
 
 void StoreService::reload_after_identity_reset() {
@@ -424,6 +432,7 @@ void StoreService::reload_after_identity_reset() {
     std::error_code ec;
     std::filesystem::remove(store_profile_path(), ec);
     std::filesystem::remove(configurator_session_path(), ec);
+    std::filesystem::remove(fairplay_enroll_state_path(), ec);
     if (std::filesystem::is_directory(state_dir_, ec)) {
         for (const auto& entry : std::filesystem::directory_iterator(state_dir_, ec)) {
             const std::string name = entry.path().filename().string();
@@ -431,6 +440,20 @@ void StoreService::reload_after_identity_reset() {
                 std::filesystem::remove(entry.path(), ec);
             }
         }
+    }
+    {
+        std::lock_guard fp_lock(fp_enroll_mu_);
+        last_store_cred_ = ConfiguratorSession{};
+        fp_enrolled_dsids_.clear();
+        fp_limit_reached_dsids_.clear();
+        fp_backoff_dsid_ = 0;
+        fp_backoff_until_ = {};
+        fp_last_status_ = "idle";
+        fp_last_error_.clear();
+        fp_last_dsid_ = 0;
+        fp_last_user_id_ = 0;
+        fp_last_keys_written_ = 0;
+        fp_last_attempt_ts_ = 0;
     }
 }
 
@@ -1393,12 +1416,16 @@ HttpResponse StoreService::handle_configurator_auth(const std::vector<std::uint8
                 }
             }
             logger_.write("configurator authenticated dsid=" + sess.dsid);
+            remember_store_cred(sess.dsid, sess.password_token, sess.pod, sess.storefront);
+            const bool enrolled_now =
+                try_auto_enroll_with_cred(sess.dsid, sess.password_token, sess.pod, sess.storefront);
             ipa::Json j = ipa::Json::object();
             j.set("ok", true);
             j.set("authenticated", true);
             j.set("dsid", sess.dsid);
             j.set("pod", sess.pod);
             j.set("storefront", sess.storefront);
+            j.set("fairplay_enrolled", enrolled_now || has_fairplay_credentials());
             return make_json_resp(200, j);
         }
 
@@ -1729,6 +1756,8 @@ HttpResponse StoreService::handle_configurator_acquire(const std::vector<std::ui
                 success_resp.body.assign(reinterpret_cast<const char*>(encoded.data()), encoded.size());
                 success_resp.headers["Cache-Control"] = "no-store";
                 logger_.write("configurator acquire ok item=" + std::to_string(item_id));
+                remember_store_cred(cred.dsid, cred.token, cred.pod, cred.storefront);
+                (void)try_auto_enroll_with_cred(cred.dsid, cred.token, cred.pod, cred.storefront);
                 return true;
             } catch (const std::exception&) {
                 msg_out = "not_plist";
@@ -1976,6 +2005,638 @@ StoreService::HealthStats StoreService::health_stats() const {
     out.sap_hits = sap_hits_;
     out.cfg_hits = cfg_hits_;
     return out;
+}
+
+
+namespace {
+
+bool fp_contains_ci(std::string_view hay, std::string_view needle) {
+    if (needle.empty() || needle.size() > hay.size()) return false;
+    const std::string h = lower_ascii(hay);
+    const std::string n = lower_ascii(needle);
+    return h.find(n) != std::string::npos;
+}
+
+bool fp_is_limit_failure(std::string_view failure_type, std::string_view message) {
+    if (failure_type == "2015" || failure_type == "3005" || failure_type == "5002") return true;
+    return fp_contains_ci(message, "5 computers") ||
+           fp_contains_ci(message, "authorized 5") ||
+           fp_contains_ci(message, "deauthorize") ||
+           fp_contains_ci(message, "authorization limit");
+}
+
+bool fp_is_auth_expired(int http_status, std::string_view failure_type) {
+    if (http_status == 401 || http_status == 403) return true;
+    return failure_type == "2002" || failure_type == "2034" ||
+           failure_type == "2042" || failure_type == "5000";
+}
+
+bool fp_valid_apple_url(std::string_view url) {
+    if (!url.starts_with("https://")) return false;
+    const auto rest = url.substr(8);
+    const auto slash = rest.find('/');
+    if (slash == std::string_view::npos || slash == 0) return false;
+    const std::string host = lower_ascii(rest.substr(0, slash));
+    if (host.size() <= 10 || host.size() > 128 || !host.ends_with(".apple.com")) return false;
+    for (char c : host) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (!((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '.' || u == '-')) return false;
+    }
+    for (char c : rest.substr(slash)) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u <= 0x20u || u >= 0x7fu) return false;
+    }
+    return true;
+}
+
+std::string fp_build_authorize_url(std::string_view explicit_url, std::string_view pod) {
+    if (!explicit_url.empty() && fp_valid_apple_url(explicit_url)) {
+        return std::string(explicit_url);
+    }
+    if (!pod.empty()) {
+        std::string_view p = pod;
+        if (!p.empty() && (p.front() == 'p' || p.front() == 'P')) p.remove_prefix(1);
+        if (!p.empty() && p.size() <= 3 && is_all_digits(p)) {
+            const std::uint64_t v = parse_u64_strict(p);
+            if (v >= 1 && v <= 999) {
+                return "https://p" + std::to_string(v) +
+                       "-buy.itunes.apple.com/commerce/machine/authorize";
+            }
+        }
+    }
+    return "https://buy.itunes.apple.com/commerce/machine/authorize";
+}
+
+std::string fp_sanitize_machine_name(std::string_view raw, std::string_view guid_upper) {
+    std::string clean;
+    if (!raw.empty() && raw.size() <= 48) {
+        for (char c : raw) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') ||
+                (u >= '0' && u <= '9') || u == '-' || u == '_') {
+                clean.push_back(c);
+            }
+        }
+    }
+    if (!clean.empty()) return clean;
+    if (guid_upper.size() >= 12) return "iDroidMac-" + std::string(guid_upper.substr(8, 4));
+    return "iDroidMac";
+}
+
+std::string fp_hex_u32(std::uint32_t v) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%08x", v);
+    return std::string(buf);
+}
+
+}  // namespace
+
+void StoreService::set_gsa_headers_provider(GsaHeadersProvider fn) {
+    std::lock_guard lock(fp_enroll_mu_);
+    gsa_headers_provider_ = std::move(fn);
+}
+
+void StoreService::set_fairplay_hooks(FairPlayHasCredsFn has_creds,
+                                      FairPlayImportCredFn import_cred) {
+    std::lock_guard lock(fp_enroll_mu_);
+    fp_has_creds_ = std::move(has_creds);
+    fp_import_cred_ = std::move(import_cred);
+}
+
+bool StoreService::has_fairplay_credentials() const {
+    FairPlayHasCredsFn fn;
+    {
+        std::lock_guard lock(fp_enroll_mu_);
+        fn = fp_has_creds_;
+    }
+    return fn && fn();
+}
+
+void StoreService::remember_store_cred(const std::string& dsid,
+                                       const std::string& token,
+                                       const std::string& pod,
+                                       const std::string& storefront) {
+    if (dsid.empty() || token.empty()) return;
+    std::lock_guard lock(fp_enroll_mu_);
+    last_store_cred_.dsid = dsid;
+    last_store_cred_.password_token = token;
+    if (!pod.empty()) last_store_cred_.pod = pod;
+    if (!storefront.empty()) last_store_cred_.storefront = storefront;
+}
+
+void StoreService::load_fp_enroll_state_locked() {
+    std::vector<std::uint8_t> raw;
+    if (!read_file_bytes_limited(fairplay_enroll_state_path(), raw) || raw.empty()) return;
+    try {
+        const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+        const ipa::Json doc = ipa::Json::parse(text);
+        if (!doc.is_object()) return;
+        if (const auto* arr = doc.get("enrolled_dsids"); arr && arr->as_array()) {
+            for (const auto& item : *arr->as_array()) {
+                const std::uint64_t d = parse_u64_strict(json_scalar_str(&item));
+                if (d > 0) fp_enrolled_dsids_.insert(d);
+            }
+        }
+        if (const auto* arr = doc.get("limit_reached_dsids"); arr && arr->as_array()) {
+            for (const auto& item : *arr->as_array()) {
+                const std::uint64_t d = parse_u64_strict(json_scalar_str(&item));
+                if (d > 0) fp_limit_reached_dsids_.insert(d);
+            }
+        }
+        const std::string st = json_scalar_str(doc.get("last_status"));
+        if (!st.empty()) fp_last_status_ = st;
+        fp_last_error_ = json_scalar_str(doc.get("last_error"));
+        fp_last_dsid_ = parse_u64_strict(json_scalar_str(doc.get("last_dsid")));
+        fp_last_user_id_ = static_cast<std::uint32_t>(parse_u64_strict(json_scalar_str(doc.get("last_user_id"))));
+        fp_last_keys_written_ = static_cast<std::size_t>(parse_u64_strict(json_scalar_str(doc.get("last_keys_written"))));
+        fp_last_attempt_ts_ = static_cast<std::int64_t>(parse_u64_strict(json_scalar_str(doc.get("last_attempt_ts"))));
+    } catch (const std::exception&) {
+    }
+}
+
+void StoreService::save_fp_enroll_state_locked() const {
+    ipa::Json enrolled = ipa::Json::array();
+    for (std::uint64_t d : fp_enrolled_dsids_) enrolled.push(std::to_string(d));
+    ipa::Json limited = ipa::Json::array();
+    for (std::uint64_t d : fp_limit_reached_dsids_) limited.push(std::to_string(d));
+    ipa::Json doc = ipa::Json::object();
+    doc.set("enrolled_dsids", std::move(enrolled));
+    doc.set("limit_reached_dsids", std::move(limited));
+    doc.set("last_status", fp_last_status_);
+    doc.set("last_error", fp_last_error_);
+    doc.set("last_dsid", std::to_string(fp_last_dsid_));
+    doc.set("last_user_id", static_cast<std::uint64_t>(fp_last_user_id_));
+    doc.set("last_keys_written", static_cast<std::uint64_t>(fp_last_keys_written_));
+    doc.set("last_attempt_ts", static_cast<std::uint64_t>(fp_last_attempt_ts_ > 0 ? fp_last_attempt_ts_ : 0));
+    const std::string dumped = doc.dump();
+    (void)write_file_atomic_0600(fairplay_enroll_state_path(), dumped.data(), dumped.size());
+}
+
+void StoreService::on_fairplay_erased() {
+    std::lock_guard lock(fp_enroll_mu_);
+    fp_enrolled_dsids_.clear();
+    fp_backoff_dsid_ = 0;
+    fp_backoff_until_ = {};
+    fp_last_status_ = "erased";
+    fp_last_error_.clear();
+    fp_last_keys_written_ = 0;
+    save_fp_enroll_state_locked();
+}
+
+HttpResponse StoreService::handle_fairplay_auto_enroll_status() {
+    const bool have_creds = has_fairplay_credentials();
+    bool has_store_session = false;
+    {
+        std::lock_guard lock(mutex_);
+        has_store_session = cfg_session_.valid();
+    }
+    std::lock_guard lock(fp_enroll_mu_);
+    if (!has_store_session) has_store_session = last_store_cred_.valid();
+    ipa::Json j = ipa::Json::object();
+    j.set("ok", true);
+    j.set("available", have_creds);
+    j.set("has_store_session", has_store_session);
+    j.set("last_status", fp_last_status_);
+    if (!fp_last_error_.empty()) j.set("last_error", fp_last_error_);
+    j.set("last_dsid", std::to_string(fp_last_dsid_));
+    if (fp_last_user_id_ != 0) j.set("last_user_id", fp_hex_u32(fp_last_user_id_));
+    j.set("last_keys_written", static_cast<std::uint64_t>(fp_last_keys_written_));
+    j.set("enrolled_count", static_cast<std::uint64_t>(fp_enrolled_dsids_.size()));
+    j.set("limit_reached_count", static_cast<std::uint64_t>(fp_limit_reached_dsids_.size()));
+    const auto now = std::chrono::steady_clock::now();
+    std::uint64_t retry_sec = 0;
+    if (fp_backoff_dsid_ != 0 && now < fp_backoff_until_) {
+        const auto rem = std::chrono::duration_cast<std::chrono::seconds>(fp_backoff_until_ - now).count();
+        retry_sec = rem > 0 ? static_cast<std::uint64_t>(rem) : 1;
+    }
+    j.set("retry_after_sec", retry_sec);
+    return make_json_resp(200, j);
+}
+
+HttpResponse StoreService::run_fairplay_auto_enroll(std::uint64_t dsid,
+                                                    const std::string& x_token,
+                                                    const std::string& pod,
+                                                    const std::string& storefront,
+                                                    const std::string& authorize_url,
+                                                    const std::string& machine_name,
+                                                    bool force) {
+    if (dsid == 0 || x_token.empty() || x_token.size() > 4096) {
+        return make_error_resp(400, "missing_dsid_or_x_token");
+    }
+    if (!transport_) {
+        return make_error_resp(503, "HTTP transport unavailable");
+    }
+
+    GsaHeadersProvider gsa_provider;
+    FairPlayImportCredFn import_cred;
+    FairPlayHasCredsFn has_creds_fn;
+    {
+        std::lock_guard lock(fp_enroll_mu_);
+        gsa_provider = gsa_headers_provider_;
+        import_cred = fp_import_cred_;
+        has_creds_fn = fp_has_creds_;
+    }
+    if (!import_cred) {
+        return make_error_resp(503, "FairPlay credential sink unavailable");
+    }
+    const bool already_have_creds = has_creds_fn && has_creds_fn();
+
+    std::unique_lock fp_lock(fp_enroll_mu_);
+    const auto now_mono = std::chrono::steady_clock::now();
+    if (!force && fp_limit_reached_dsids_.count(dsid) > 0) {
+        ipa::Json j = ipa::Json::object();
+        j.set("ok", false);
+        j.set("status", "limit_reached");
+        j.set("error", "max_5_computers");
+        return make_json_resp(409, j);
+    }
+    if (!force && already_have_creds && fp_enrolled_dsids_.count(dsid) > 0) {
+        ipa::Json j = ipa::Json::object();
+        j.set("ok", true);
+        j.set("status", "already_enrolled");
+        return make_json_resp(200, j);
+    }
+    if (!force && fp_backoff_dsid_ == dsid && now_mono < fp_backoff_until_) {
+        const auto rem = std::chrono::duration_cast<std::chrono::seconds>(fp_backoff_until_ - now_mono).count();
+        ipa::Json j = ipa::Json::object();
+        j.set("ok", false);
+        j.set("status", "cooldown");
+        j.set("error", "cooldown");
+        j.set("retry_after_sec", static_cast<std::uint64_t>(rem > 0 ? rem : 1));
+        return make_json_resp(429, j);
+    }
+
+    fp_last_dsid_ = dsid;
+    fp_last_attempt_ts_ = static_cast<std::int64_t>(std::time(nullptr));
+    fp_last_status_ = "enrolling";
+    fp_last_error_.clear();
+
+    // Snapshot persistent identity without holding StoreService::mutex_ across network I/O
+    const auto id_snap = [this]() {
+        std::lock_guard lock(mutex_);
+        return identity_store_.identity();
+    }();
+    std::string guid_upper;
+    std::vector<std::uint8_t> hw6_vec;
+    guid_upper = id_snap.store_guid;
+    for (char& ch : guid_upper) {
+        if (ch >= 'a' && ch <= 'f') ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    if (!parse_hex_bytes(guid_upper, hw6_vec) || hw6_vec.size() != rw_fp_enroll::kHardwareBytes) {
+        fp_last_status_ = "error";
+        fp_last_error_ = "invalid_store_guid";
+        save_fp_enroll_state_locked();
+        return make_error_resp(500, "invalid_store_guid");
+    }
+
+    std::uint8_t hw6[rw_fp_enroll::kHardwareBytes] = {};
+    std::memcpy(hw6, hw6_vec.data(), rw_fp_enroll::kHardwareBytes);
+    rw_fp_enroll::secure_zero(hw6_vec.data(), hw6_vec.size());
+
+    std::uint8_t kbsync[rw_fp_enroll::kStoreKbsyncBytes] = {};
+    std::uint8_t payload[rw_fp_enroll::kSessionPayloadBytes] = {};
+    std::string kberr;
+    if (!rw_fp_enroll::derive_machine_authorize(hw6, dsid, kbsync, payload, &kberr)) {
+        rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+        rw_fp_enroll::secure_zero(payload, sizeof(payload));
+        fp_last_status_ = "error";
+        fp_last_error_ = kberr.empty() ? "kbsync_derive_failed" : kberr;
+        fp_backoff_dsid_ = dsid;
+        fp_backoff_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        save_fp_enroll_state_locked();
+        return make_error_resp(500, fp_last_error_);
+    }
+
+    const std::string kb_b64 =
+        base64_encode(std::vector<std::uint8_t>(kbsync, kbsync + sizeof(kbsync)));
+    rw_fp_enroll::secure_zero(kbsync, sizeof(kbsync));
+
+    const std::string clean_machine = fp_sanitize_machine_name(machine_name, guid_upper);
+    ipa::Plist plist_req = ipa::Plist::dictionary();
+    plist_req.set("kbsync", kb_b64);
+    plist_req.set("guid", guid_upper);
+    plist_req.set("machineName", clean_machine);
+    plist_req.set("ownerDsid", static_cast<std::int64_t>(dsid));
+    plist_req.set("needDiv", "1");
+    plist_req.set("xToken", x_token);
+    plist_req.set("reason", "refetchApps");
+    const auto xml_bytes = plist_req.to_xml();
+    if (xml_bytes.empty()) {
+        rw_fp_enroll::secure_zero(payload, sizeof(payload));
+        rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+        fp_last_status_ = "error";
+        fp_last_error_ = "plist_encode_failed";
+        save_fp_enroll_state_locked();
+        return make_error_resp(500, "plist_encode_failed");
+    }
+
+    std::map<std::string, std::string> gsa_hdrs;
+    if (gsa_provider) {
+        gsa_hdrs = gsa_provider();
+    }
+
+    const std::string dsid_str = std::to_string(dsid);
+    const std::string target_url = fp_build_authorize_url(authorize_url, pod);
+
+    auto build_headers = [&](const std::map<std::string, std::string>& amd_hdrs) {
+        std::map<std::string, std::string> h = {
+            {"User-Agent", kStoreProvUserAgent},
+            {"Content-Type", "application/x-apple-plist"},
+            {"Accept-Language", "en-US"},
+            {"X-MMe-Client-Info", id_snap.client_info},
+            {"X-FM-Dsid", dsid_str},
+            {"X-Dsid", dsid_str},
+            {"ICloud-DSID", dsid_str},
+            {"X-Token", x_token},
+            {"X-Apple-I-Client-Time", utc_iso8601_now()},
+            {"X-Apple-Locale", "en_US"},
+            {"X-Apple-I-TimeZone", "UTC"},
+        };
+        if (!id_snap.device_id.empty()) h["X-Mme-Device-Id"] = id_snap.device_id;
+        if (!id_snap.local_user_hash.empty()) h["X-Apple-I-MD-LU"] = id_snap.local_user_hash;
+        const std::string rinfo =
+            (id_snap.routing_info.empty() || id_snap.routing_info == "0")
+                ? std::string(kDefaultRinfo)
+                : id_snap.routing_info;
+        h["X-Apple-I-MD-RINFO"] = rinfo;
+        if (const auto it1 = gsa_hdrs.find("X-Apple-I-MD"), it2 = gsa_hdrs.find("X-Apple-I-MD-M");
+            it1 != gsa_hdrs.end() && it2 != gsa_hdrs.end() &&
+            !it1->second.empty() && !it2->second.empty()) {
+            h["X-Apple-I-MD"] = it1->second;
+            h["X-Apple-I-MD-M"] = it2->second;
+        }
+        if (const auto it1 = amd_hdrs.find("X-Apple-AMD"), it2 = amd_hdrs.find("X-Apple-AMD-M");
+            it1 != amd_hdrs.end() && it2 != amd_hdrs.end() &&
+            !it1->second.empty() && !it2->second.empty()) {
+            h["X-Apple-AMD"] = it1->second;
+            h["X-Apple-AMD-M"] = it2->second;
+        }
+        if (!storefront.empty() && storefront.size() <= 64) {
+            h["X-Apple-Store-Front"] = storefront;
+        }
+        return h;
+    };
+
+    TransportResponse resp;
+    bool network_ok = false;
+    for (int amd_attempt = 0; amd_attempt < 2; ++amd_attempt) {
+        std::map<std::string, std::string> amd_hdrs;
+        std::string amd_err;
+        (void)get_store_amd_headers(amd_attempt > 0, amd_hdrs, amd_err);
+
+        std::string cur_url = target_url;
+        network_ok = false;
+        for (int hops = 0; hops < 4; ++hops) {
+            try {
+                TransportRequest req;
+                req.method = "POST";
+                req.url = cur_url;
+                req.headers = build_headers(amd_hdrs);
+                req.body = xml_bytes;
+                resp = transport_->request(req);
+                network_ok = true;
+            } catch (const std::exception&) {
+                network_ok = false;
+                break;
+            }
+            if (resp.status == 301 || resp.status == 302 ||
+                resp.status == 307 || resp.status == 308) {
+                const std::string loc = header_lookup_ci(resp.headers, "location");
+                if (fp_valid_apple_url(loc)) {
+                    cur_url = loc;
+                    continue;
+                }
+            }
+            break;
+        }
+        if (!network_ok) break;
+        const std::string amd_action = header_lookup_ci(resp.headers, "x-apple-amd-action");
+        if (amd_attempt == 0 && !amd_action.empty()) {
+            continue;
+        }
+        break;
+    }
+
+    if (!network_ok || resp.body.empty()) {
+        rw_fp_enroll::secure_zero(payload, sizeof(payload));
+        rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+        fp_last_status_ = "network_error";
+        fp_last_error_ = "apple_connect_failed";
+        fp_backoff_dsid_ = dsid;
+        fp_backoff_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        save_fp_enroll_state_locked();
+        logger_.write("fairplay auto_enroll network error dsid=" + dsid_str);
+        return make_error_resp(502, "apple_connect_failed");
+    }
+
+    std::string ft_str;
+    std::string msg_str;
+    std::optional<std::vector<std::uint8_t>> kb_data;
+    try {
+        const ipa::Plist res_doc = ipa::Plist::parse(resp.body);
+        ft_str = res_doc.string_or_int("failureType");
+        msg_str = res_doc.string_or_int("customerMessage");
+        if (const ipa::Plist* dlg = res_doc.get("dialog")) {
+            const std::string dm = dlg->string_or_int("message");
+            const std::string de = dlg->string_or_int("explanation");
+            if (!dm.empty()) msg_str += " " + dm;
+            if (!de.empty()) msg_str += " " + de;
+        }
+        kb_data = extract_plist_binary(res_doc, "keybag");
+    } catch (const std::exception&) {
+    }
+
+    if (fp_is_limit_failure(ft_str, msg_str)) {
+        rw_fp_enroll::secure_zero(payload, sizeof(payload));
+        rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+        fp_limit_reached_dsids_.insert(dsid);
+        fp_last_status_ = "limit_reached";
+        fp_last_error_ = ft_str.empty() ? "max_5_computers" : ("failureType_" + ft_str);
+        save_fp_enroll_state_locked();
+        logger_.write("fairplay auto_enroll limit reached dsid=" + dsid_str + " ft=" + ft_str);
+        ipa::Json j = ipa::Json::object();
+        j.set("ok", false);
+        j.set("status", "limit_reached");
+        j.set("error", "max_5_computers");
+        if (!ft_str.empty()) j.set("failure_type", ft_str);
+        return make_json_resp(409, j);
+    }
+
+    if (fp_is_auth_expired(resp.status, ft_str)) {
+        rw_fp_enroll::secure_zero(payload, sizeof(payload));
+        rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+        fp_last_status_ = "session_expired";
+        fp_last_error_ = ft_str.empty() ? ("http_" + std::to_string(resp.status)) : ("failureType_" + ft_str);
+        fp_backoff_dsid_ = dsid;
+        fp_backoff_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        save_fp_enroll_state_locked();
+        logger_.write("fairplay auto_enroll session expired http=" + std::to_string(resp.status) + " ft=" + ft_str);
+        ipa::Json j = ipa::Json::object();
+        j.set("ok", false);
+        j.set("status", "session_expired");
+        j.set("error", "auth_expired");
+        return make_json_resp(401, j);
+    }
+
+    if (resp.status != 200 || !ft_str.empty() || !kb_data || kb_data->empty()) {
+        rw_fp_enroll::secure_zero(payload, sizeof(payload));
+        rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+        fp_last_status_ = "rejected";
+        fp_last_error_ = "http_" + std::to_string(resp.status) + "_ft_" +
+                         (ft_str.empty() ? "none" : ft_str) + "_kb_" +
+                         std::to_string(kb_data ? kb_data->size() : 0);
+        fp_backoff_dsid_ = dsid;
+        fp_backoff_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        save_fp_enroll_state_locked();
+        logger_.write("fairplay auto_enroll rejected " + fp_last_error_);
+        ipa::Json j = ipa::Json::object();
+        j.set("ok", false);
+        j.set("status", "error");
+        j.set("error", "authorize_rejected");
+        j.set("http_status", static_cast<std::int64_t>(resp.status));
+        if (!ft_str.empty()) j.set("failure_type", ft_str);
+        return make_json_resp(502, j);
+    }
+
+    rw_fp_enroll::EnrollResult eres;
+    std::string uerr;
+    const bool unwrapped = rw_fp_enroll::unwrap_keybag_to_keys(
+        kb_data->data(), kb_data->size(), payload, hw6, dsid, eres, &uerr);
+    rw_fp_enroll::secure_zero(payload, sizeof(payload));
+    rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
+    rw_fp_enroll::secure_zero(kb_data->data(), kb_data->size());
+
+    if (!unwrapped || eres.keys.empty()) {
+        eres.clear();
+        fp_last_status_ = "unwrap_failed";
+        fp_last_error_ = uerr.empty() ? "keybag_unwrap_failed" : uerr;
+        fp_backoff_dsid_ = dsid;
+        fp_backoff_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        save_fp_enroll_state_locked();
+        logger_.write("fairplay auto_enroll unwrap failed: " + fp_last_error_);
+        return make_error_resp(500, fp_last_error_);
+    }
+
+    std::size_t written = 0;
+    ipa::Json selectors = ipa::Json::array();
+    std::string last_imp_err;
+    for (const auto& ak : eres.keys) {
+        std::vector<std::uint8_t> cred_bytes(ak.credential, ak.credential + rw_fp_enroll::kModelKeyBytes);
+        std::string ierr;
+        const bool ok = import_cred(cred_bytes, ierr);
+        rw_fp_enroll::secure_zero(cred_bytes.data(), cred_bytes.size());
+        if (ok) {
+            ++written;
+            selectors.push(fp_hex_u32(eres.user_id) + "_" + fp_hex_u32(ak.key_id));
+        } else if (!ierr.empty()) {
+            last_imp_err = ierr;
+        }
+    }
+    const std::uint32_t uid_done = eres.user_id;
+    eres.clear();
+
+    fp_last_user_id_ = uid_done;
+    fp_last_keys_written_ = written;
+    if (written > 0) {
+        fp_last_status_ = "enrolled";
+        fp_last_error_.clear();
+        fp_enrolled_dsids_.insert(dsid);
+        fp_limit_reached_dsids_.erase(dsid);
+        fp_backoff_dsid_ = 0;
+        fp_backoff_until_ = {};
+        save_fp_enroll_state_locked();
+        logger_.write("fairplay auto_enroll ok user=" + fp_hex_u32(uid_done) +
+                      " keys=" + std::to_string(written));
+        ipa::Json j = ipa::Json::object();
+        j.set("ok", true);
+        j.set("status", "ok");
+        j.set("user_id", fp_hex_u32(uid_done));
+        j.set("keys_written", static_cast<std::uint64_t>(written));
+        j.set("selectors", std::move(selectors));
+        return make_json_resp(200, j);
+    }
+
+    fp_last_status_ = "write_failed";
+    fp_last_error_ = last_imp_err.empty() ? "cred_write_failed" : last_imp_err;
+    save_fp_enroll_state_locked();
+    return make_error_resp(500, fp_last_error_);
+}
+
+HttpResponse StoreService::handle_fairplay_auto_enroll(const std::vector<std::uint8_t>& body) {
+    std::string req_dsid;
+    std::string req_tok;
+    std::string req_pod;
+    std::string req_sf;
+    std::string req_url;
+    std::string req_mname;
+    bool force = false;
+
+    if (!body.empty()) {
+        try {
+            const std::string text(reinterpret_cast<const char*>(body.data()), body.size());
+            const ipa::Json j = ipa::Json::parse(text);
+            if (!j.is_object()) return make_error_resp(400, "invalid JSON body");
+            req_dsid = json_scalar_str(j.get("dsid"));
+            req_tok = json_scalar_str(j.get("x_token"));
+            req_pod = json_scalar_str(j.get("pod"));
+            req_sf = json_scalar_str(j.get("storefront"));
+            req_url = json_scalar_str(j.get("authorize_url"));
+            req_mname = json_scalar_str(j.get("machine_name"));
+            if (const auto* f = j.get("force"); f && f->as_bool()) force = *f->as_bool();
+        } catch (const std::exception&) {
+            return make_error_resp(400, "invalid JSON body");
+        }
+    }
+
+    if (req_dsid.empty() || req_tok.empty()) {
+        ConfiguratorSession fallback;
+        {
+            std::lock_guard lock(mutex_);
+            if (cfg_session_.valid()) fallback = cfg_session_;
+        }
+        if (!fallback.valid()) {
+            std::lock_guard lock(fp_enroll_mu_);
+            if (last_store_cred_.valid()) fallback = last_store_cred_;
+        }
+        if (fallback.valid()) {
+            if (req_dsid.empty()) req_dsid = fallback.dsid;
+            if (req_tok.empty()) req_tok = fallback.password_token;
+            if (req_pod.empty()) req_pod = fallback.pod;
+            if (req_sf.empty()) req_sf = fallback.storefront;
+        }
+    }
+
+    const std::uint64_t dsid = parse_u64_strict(req_dsid);
+    if (dsid == 0 || req_tok.empty()) {
+        return make_error_resp(400, "no signed-in Store session; sign in to App Store or Configurator first");
+    }
+    return run_fairplay_auto_enroll(dsid, req_tok, req_pod, req_sf, req_url, req_mname, force);
+}
+
+bool StoreService::try_auto_enroll_with_cred(const std::string& dsid_str,
+                                             const std::string& x_token,
+                                             const std::string& pod,
+                                             const std::string& storefront) {
+    if (has_fairplay_credentials()) return true;
+    const std::uint64_t dsid = parse_u64_strict(dsid_str);
+    if (dsid == 0 || x_token.empty()) return false;
+    const HttpResponse r = run_fairplay_auto_enroll(dsid, x_token, pod, storefront, "", "", false);
+    return r.status == 200;
+}
+
+bool StoreService::try_auto_enroll_from_saved() {
+    if (has_fairplay_credentials()) return true;
+    ConfiguratorSession sess;
+    {
+        std::lock_guard lock(mutex_);
+        if (cfg_session_.valid()) sess = cfg_session_;
+    }
+    if (!sess.valid()) {
+        std::lock_guard lock(fp_enroll_mu_);
+        if (last_store_cred_.valid()) sess = last_store_cred_;
+    }
+    if (!sess.valid()) return false;
+    return try_auto_enroll_with_cred(sess.dsid, sess.password_token, sess.pod, sess.storefront);
 }
 
 }  // namespace idroid::appleauth

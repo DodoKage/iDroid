@@ -579,6 +579,22 @@ bool FairPlayService::available() const {
     return auth_info().available;
 }
 
+bool FairPlayService::import_credential_bytes_direct(const std::vector<std::uint8_t>& bytes,
+                                                     std::string& error) {
+    return import_credential_bytes(bytes, error);
+}
+
+void FairPlayService::set_auto_enroll_hooks(AutoEnrollHandler enroll_handler,
+                                            AutoEnrollStatusHandler status_handler,
+                                            AutoEnrollTrigger try_auto_trigger,
+                                            std::function<void()> on_erased) {
+    std::lock_guard lock(hooks_mu_);
+    auto_enroll_handler_ = std::move(enroll_handler);
+    auto_enroll_status_handler_ = std::move(status_handler);
+    auto_enroll_trigger_ = std::move(try_auto_trigger);
+    on_erased_hook_ = std::move(on_erased);
+}
+
 FairPlayService::AuthInfo FairPlayService::auth_info() const {
     std::lock_guard lock(auth_mu_);
     AuthInfo out;
@@ -1191,8 +1207,38 @@ HttpResponse FairPlayService::route_non_streaming(const HttpRequest& req) {
         if (!allowed) return make_error(415, "unsupported content type");
     }
 
+    if (req.method == "GET" && path == "/v1/fairplay/auto_enroll/status") {
+        AutoEnrollStatusHandler handler;
+        {
+            std::lock_guard lock(hooks_mu_);
+            handler = auto_enroll_status_handler_;
+        }
+        if (!handler) return make_error(503, "auto-enroll unavailable");
+        return handler();
+    }
+
+    if (req.method == "POST" && path == "/v1/fairplay/auto_enroll") {
+        AutoEnrollHandler handler;
+        {
+            std::lock_guard lock(hooks_mu_);
+            handler = auto_enroll_handler_;
+        }
+        if (!handler) return make_error(503, "auto-enroll unavailable");
+        return handler(req.body);
+    }
+
     if (req.method == "GET" && (path == "/health" || path == "/v1/fairplay/status")) {
-        const AuthInfo a = auth_info();
+        AuthInfo a = auth_info();
+        if (!a.available && path == "/v1/fairplay/status") {
+            AutoEnrollTrigger trigger;
+            {
+                std::lock_guard lock(hooks_mu_);
+                trigger = auto_enroll_trigger_;
+            }
+            if (trigger && trigger()) {
+                a = auth_info();
+            }
+        }
         ipa::Json d = ipa::Json::object();
         d.set("ok", true);
         d.set("available", a.available);
@@ -1237,6 +1283,12 @@ HttpResponse FairPlayService::route_non_streaming(const HttpRequest& req) {
         }
         clear_verified();
         (void)clear_work_files();
+        std::function<void()> on_erased;
+        {
+            std::lock_guard lock(hooks_mu_);
+            on_erased = on_erased_hook_;
+        }
+        if (on_erased) on_erased();
         ipa::Json d = ipa::Json::object();
         d.set("ok", true);
         d.set("removed", static_cast<std::uint64_t>(removed));

@@ -11,7 +11,9 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -69,6 +71,17 @@ class StoreService {
     HttpResponse handle_config_get();
     HttpResponse handle_config_post(const std::vector<std::uint8_t>& body);
 
+    // Zero-Mac / zero-VM FairPlay machine authorization (commerce/machine/authorize -> 16B credentials)
+    using GsaHeadersProvider = std::function<std::map<std::string, std::string>()>;
+    using FairPlayHasCredsFn = std::function<bool()>;
+    using FairPlayImportCredFn = std::function<bool(const std::vector<std::uint8_t>&, std::string&)>;
+    void set_gsa_headers_provider(GsaHeadersProvider fn);
+    void set_fairplay_hooks(FairPlayHasCredsFn has_creds, FairPlayImportCredFn import_cred);
+    HttpResponse handle_fairplay_auto_enroll(const std::vector<std::uint8_t>& body);
+    HttpResponse handle_fairplay_auto_enroll_status();
+    bool try_auto_enroll_from_saved();
+    void on_fairplay_erased();
+
     // Summary counters for /health
     struct HealthStats {
         bool store_provisioned = false;
@@ -102,6 +115,7 @@ class StoreService {
     std::filesystem::path configurator_session_path() const { return state_dir_ / "configurator_session.json"; }
     std::filesystem::path storefront_path() const { return state_dir_ / "storefront.txt"; }
     std::filesystem::path auth_native_mode_path() const { return state_dir_ / "auth_native_mode.txt"; }
+    std::filesystem::path fairplay_enroll_state_path() const { return state_dir_ / "fairplay_enroll_state.json"; }
 
     apple_auth::HardwareId hardware_id_locked() const;
     apple_auth::Profile* load_md_profile_locked(std::uint64_t dsid);
@@ -127,6 +141,25 @@ class StoreService {
     std::string lookup_ios_external_version(std::uint64_t item_id, const std::string& cc);
     std::vector<std::uint64_t> lookup_bundle_items(std::uint64_t item_id, const std::string& cc);
 
+    void load_fp_enroll_state_locked();
+    void save_fp_enroll_state_locked() const;
+    bool has_fairplay_credentials() const;
+    void remember_store_cred(const std::string& dsid,
+                             const std::string& token,
+                             const std::string& pod,
+                             const std::string& storefront);
+    HttpResponse run_fairplay_auto_enroll(std::uint64_t dsid,
+                                          const std::string& x_token,
+                                          const std::string& pod,
+                                          const std::string& storefront,
+                                          const std::string& authorize_url,
+                                          const std::string& machine_name,
+                                          bool force);
+    bool try_auto_enroll_with_cred(const std::string& dsid,
+                                   const std::string& x_token,
+                                   const std::string& pod,
+                                   const std::string& storefront);
+
     std::filesystem::path state_dir_;
     IdentityStore& identity_store_;
     std::shared_ptr<HttpTransport> transport_;
@@ -148,6 +181,22 @@ class StoreService {
     std::uint64_t kbsync_hits_ = 0;
     std::uint64_t sap_hits_ = 0;
     std::uint64_t cfg_hits_ = 0;
+
+    mutable std::mutex fp_enroll_mu_;
+    GsaHeadersProvider gsa_headers_provider_;
+    FairPlayHasCredsFn fp_has_creds_;
+    FairPlayImportCredFn fp_import_cred_;
+    ConfiguratorSession last_store_cred_;
+    std::set<std::uint64_t> fp_enrolled_dsids_;
+    std::set<std::uint64_t> fp_limit_reached_dsids_;
+    std::uint64_t fp_backoff_dsid_ = 0;
+    std::chrono::steady_clock::time_point fp_backoff_until_{};
+    std::string fp_last_status_ = "idle";
+    std::string fp_last_error_;
+    std::uint64_t fp_last_dsid_ = 0;
+    std::uint32_t fp_last_user_id_ = 0;
+    std::size_t fp_last_keys_written_ = 0;
+    std::int64_t fp_last_attempt_ts_ = 0;
 };
 
 }  // namespace idroid::appleauth

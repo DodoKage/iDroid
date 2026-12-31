@@ -124,6 +124,7 @@ add_library(idroid-appleauth-core STATIC
     iosstore_adapter.cpp
     iosstore_nac.cpp
     store_service.cpp
+    fairplay_enroll.cpp
     fairplay_service.cpp
 )
 target_include_directories(idroid-appleauth-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

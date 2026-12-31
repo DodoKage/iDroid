@@ -4098,34 +4098,51 @@ public final class SettingsActivity extends Activity {
                     android.widget.Toast.LENGTH_LONG).show();
             return;
         }
-        if (st.fairplayAvailable) {
-            CharSequence[] items = new CharSequence[] {
-                    getString(R.string.settings_apple_auth_fairplay_import),
-                    getString(R.string.settings_apple_auth_fairplay_clear),
-            };
-            Dialogs.builder(this)
-                    .setTitle(R.string.settings_apple_auth_fairplay)
-                    .setItems(items, (dialog, which) -> {
-                        if (which == 0) {
-                            launchFairPlayPicker();
-                        } else {
-                            new Thread(() -> {
-                                AppleAuth.Result r = AppleAuth.eraseFairPlay();
-                                runOnUiThread(() -> {
-                                    if (isFinishing() || isDestroyed()) return;
-                                    android.widget.Toast.makeText(this,
-                                            r.ok ? getString(R.string.settings_apple_auth_fairplay_cleared)
-                                                    : getString(R.string.settings_apple_auth_fairplay_failed, r.message),
-                                            android.widget.Toast.LENGTH_LONG).show();
-                                    appleAuthStatus = null;
-                                    probeAppleAuthAsync(current);
-                                });
-                            }, "fp-erase").start();
-                        }
-                    }).show();
-        } else {
-            launchFairPlayPicker();
-        }
+        CharSequence[] items = st.fairplayAvailable
+                ? new CharSequence[] {
+                        getString(R.string.settings_apple_auth_fairplay_auto),
+                        getString(R.string.settings_apple_auth_fairplay_import),
+                        getString(R.string.settings_apple_auth_fairplay_clear),
+                }
+                : new CharSequence[] {
+                        getString(R.string.settings_apple_auth_fairplay_auto),
+                        getString(R.string.settings_apple_auth_fairplay_import),
+                };
+        Dialogs.builder(this)
+                .setTitle(R.string.settings_apple_auth_fairplay)
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) {
+                        android.widget.Toast.makeText(this, R.string.settings_apple_auth_fairplay_auto_running,
+                                android.widget.Toast.LENGTH_SHORT).show();
+                        new Thread(() -> {
+                            AppleAuth.Result r = AppleAuth.autoEnrollFairPlay(st.fairplayAvailable);
+                            runOnUiThread(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                android.widget.Toast.makeText(this,
+                                        r.ok ? getString(R.string.settings_apple_auth_fairplay_imported)
+                                                : getString(R.string.settings_apple_auth_fairplay_failed, r.message),
+                                        android.widget.Toast.LENGTH_LONG).show();
+                                appleAuthStatus = null;
+                                probeAppleAuthAsync(current);
+                            });
+                        }, "fp-auto-enroll").start();
+                    } else if (which == 1) {
+                        launchFairPlayPicker();
+                    } else {
+                        new Thread(() -> {
+                            AppleAuth.Result r = AppleAuth.eraseFairPlay();
+                            runOnUiThread(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                android.widget.Toast.makeText(this,
+                                        r.ok ? getString(R.string.settings_apple_auth_fairplay_cleared)
+                                                : getString(R.string.settings_apple_auth_fairplay_failed, r.message),
+                                        android.widget.Toast.LENGTH_LONG).show();
+                                appleAuthStatus = null;
+                                probeAppleAuthAsync(current);
+                            });
+                        }, "fp-erase").start();
+                    }
+                }).show();
     }
 
     private void launchFairPlayPicker() {

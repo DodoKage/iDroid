@@ -13,3 +13,7 @@ Third-party components fetched and built by scripts/build-appleauth.sh:
   AArch64 CPU emulation for standalone on-device Absinthe / NAC qualification.
 - Architecture and on-device NAC shim conventions adapted from tiann/iauth
   (GPL-3.0-or-later).
+- GIT-LINCC/nx789j-hakios-ios26 (GPL-3.0-or-later) and hyperion-cs/appleseum
+  (commit 9122070, Apache-2.0 License)
+  Pure-C++20 zero-VM FairPlay machine-authorization kbsync, keybag unwrap, and
+  SC Info.sidb account key extraction (tools/appleauth/fairplay_enroll*).

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../appleauth.hpp"
+#include "../fairplay_enroll.hpp"
 #include "../fairplay_service.hpp"
 #include "../store_service.hpp"
 #include "auth_protocol.h"
@@ -320,6 +321,103 @@ void test_log_rotation() {
     std::filesystem::remove_all(root);
 }
 
+
+void test_fairplay_auto_enroll() {
+    // 1. Type-2 machine-authorize kbsync derivation & self-verification
+    const std::uint8_t hw6[6] = {0x1e, 0xcd, 0x05, 0xd6, 0xfe, 0xd2};
+    const std::uint64_t dsid = 12345678901ULL;
+    std::uint8_t kbsync[rw_fp_enroll::kStoreKbsyncBytes] = {};
+    std::uint8_t payload[rw_fp_enroll::kSessionPayloadBytes] = {};
+    std::string err;
+    assert(rw_fp_enroll::derive_machine_authorize(hw6, dsid, kbsync, payload, &err));
+    std::vector<std::uint8_t> clear;
+    assert(rw_fp_enroll::detail::kbsync_verify_packet(kbsync, sizeof(kbsync), hw6, dsid, &clear));
+    assert(clear.size() >= rw_fp_enroll::kSessionPayloadBytes);
+    assert(rw_fp_enroll::detail::sidb_root_cursor(hw6) >= 1 &&
+           rw_fp_enroll::detail::sidb_root_cursor(hw6) <= 12);
+
+    // 2. End-to-end Daemon route checks: missing session -> 400, status -> 200,
+    //    limit_reached (failureType 2015) -> 409 lock, auth expired -> 401 + 429 cooldown
+    class MockEnrollTransport : public HttpTransport {
+      public:
+        int mode = 0; // 0 = limit 2015, 1 = auth expired 401
+        int calls = 0;
+        TransportResponse request(const TransportRequest& req) override {
+            ++calls;
+            TransportResponse r;
+            if (req.url.find("/commerce/machine/authorize") != std::string::npos) {
+                assert(req.method == "POST");
+                assert(req.headers.count("X-Token") == 1);
+                assert(req.headers.count("X-Dsid") == 1);
+                if (mode == 0) {
+                    r.status = 200;
+                    const std::string xml =
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        "<plist version=\"1.0\"><dict>"
+                        "<key>failureType</key><string>2015</string>"
+                        "<key>customerMessage</key><string>You have authorized 5 computers</string>"
+                        "</dict></plist>";
+                    r.body.assign(xml.begin(), xml.end());
+                } else {
+                    r.status = 401;
+                    const std::string xml =
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+                        "<plist version=\"1.0\"><dict>"
+                        "<key>failureType</key><string>2034</string>"
+                        "</dict></plist>";
+                    r.body.assign(xml.begin(), xml.end());
+                }
+                return r;
+            }
+            r.status = 404;
+            return r;
+        }
+    };
+
+    const auto root = temporary_directory();
+    auto mock = std::make_shared<MockEnrollTransport>();
+    DaemonConfig config;
+    config.state_dir = root;
+    config.fairplay_port = 0;
+    config.nac_port = 0;
+    config.transport = mock;
+    Daemon daemon(config);
+
+    // Status without session
+    auto st = daemon.route({"GET", "/v1/fairplay/auto_enroll/status", {}, {}}, false);
+    assert(st.status == 200 && st.body.find("\"ok\":true") != std::string::npos);
+
+    // Empty body without session -> 400
+    auto empty_r = daemon.route({"POST", "/v1/fairplay/auto_enroll", {{"content-type", "application/json"}}, {'{', '}'}}, false);
+    assert(empty_r.status == 400);
+
+    // FailureType 2015 -> 409 limit_reached, subsequent non-force call skipped without hitting transport
+    const std::string body1 = R"({"dsid":"12345678","x_token":"tok_abc","pod":"3","storefront":"143441-1,29"})";
+    auto lim1 = daemon.route({"POST", "/v1/fairplay/auto_enroll", {{"content-type", "application/json"}},
+                              std::vector<std::uint8_t>(body1.begin(), body1.end())}, false);
+    assert(lim1.status == 409 && lim1.body.find("limit_reached") != std::string::npos);
+    const int calls_after_lim = mock->calls;
+    auto lim2 = daemon.route({"POST", "/v1/fairplay/auto_enroll", {{"content-type", "application/json"}},
+                              std::vector<std::uint8_t>(body1.begin(), body1.end())}, false);
+    assert(lim2.status == 409 && mock->calls == calls_after_lim);
+
+    // Auth expired on another DSID -> 401 then 429 cooldown
+    mock->mode = 1;
+    const std::string body2 = R"({"dsid":"87654321","x_token":"tok_xyz","pod":"3"})";
+    auto exp1 = daemon.route({"POST", "/v1/fairplay/auto_enroll", {{"content-type", "application/json"}},
+                              std::vector<std::uint8_t>(body2.begin(), body2.end())}, false);
+    assert(exp1.status == 401 && exp1.body.find("session_expired") != std::string::npos);
+    auto exp2 = daemon.route({"POST", "/v1/fairplay/auto_enroll", {{"content-type", "application/json"}},
+                              std::vector<std::uint8_t>(body2.begin(), body2.end())}, false);
+    assert(exp2.status == 429 && exp2.body.find("cooldown") != std::string::npos);
+
+    // FairPlay port route wiring also responds
+    auto fp_st = daemon.route_fairplay({"GET", "/v1/fairplay/auto_enroll/status", {}, {}});
+    assert(fp_st.status == 200 && fp_st.body.find("\"limit_reached_count\":1") != std::string::npos);
+
+    std::filesystem::remove_all(root);
+}
+
 void test_apple_auth_core() {
     const auto hardware20 = apple_auth::local_hardware_id();
     const std::span<const std::uint8_t> hardware6(hardware20.data(), 6);
@@ -338,5 +436,6 @@ int main() {
     test_fairplay_service();
     test_log_rotation();
     test_apple_auth_core();
+    test_fairplay_auto_enroll();
     return 0;
 }

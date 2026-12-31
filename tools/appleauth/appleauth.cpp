@@ -1814,6 +1814,29 @@ Daemon::Daemon(DaemonConfig config)
     fairplay_service_ = std::make_unique<FairPlayService>(
         config_.state_dir, config_.fairplay_port, config_.transport, logger_,
         config_.allow_insecure_url);
+    store_service_->set_gsa_headers_provider([this]() -> std::map<std::string, std::string> {
+        try {
+            return anisette_headers();
+        } catch (const std::exception&) {
+            return {};
+        }
+    });
+    store_service_->set_fairplay_hooks(
+        [this]() { return fairplay_service_ && fairplay_service_->available(); },
+        [this](const std::vector<std::uint8_t>& cred, std::string& err) {
+            if (!fairplay_service_) {
+                err = "FairPlay service unavailable";
+                return false;
+            }
+            return fairplay_service_->import_credential_bytes_direct(cred, err);
+        });
+    fairplay_service_->set_auto_enroll_hooks(
+        [this](const std::vector<std::uint8_t>& body) {
+            return store_service_->handle_fairplay_auto_enroll(body);
+        },
+        [this]() { return store_service_->handle_fairplay_auto_enroll_status(); },
+        [this]() { return store_service_->try_auto_enroll_from_saved(); },
+        [this]() { store_service_->on_fairplay_erased(); });
 }
 
 Daemon::~Daemon() {
@@ -2229,6 +2252,14 @@ HttpResponse Daemon::route_anisette(const HttpRequest& request) {
         if (request.method != "POST") return json_response(405, error_json("method not allowed"));
         return store_service_->handle_configurator_acquire(request.body);
     }
+    if (path == "/v1/fairplay/auto_enroll") {
+        if (request.method != "POST") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_fairplay_auto_enroll(request.body);
+    }
+    if (path == "/v1/fairplay/auto_enroll/status") {
+        if (request.method != "GET") return json_response(405, error_json("method not allowed"));
+        return store_service_->handle_fairplay_auto_enroll_status();
+    }
     if (path == "/v1/config") {
         if (request.method == "GET") return store_service_->handle_config_get();
         if (request.method == "POST") return store_service_->handle_config_post(request.body);
@@ -2296,6 +2327,7 @@ void Daemon::log_request(const HttpRequest& request, int status) {
         path == "/sign" || path == "/v1/configurator/status" || path == "/v1/configurator/auth" ||
         path == "/v1/configurator/acquire" || path == "/v1/configurator/erase" ||
         path == "/v1/config" || path == "/v1/store/headers" || path == "/v1/store/kbsync" ||
+        path == "/v1/fairplay/auto_enroll" || path == "/v1/fairplay/auto_enroll/status" ||
         path == "/absinthe-sign" || path == "/absinthe" || path == "/absinthe-healthz";
     const auto safe_method = (request.method == "GET" || request.method == "POST" ||
                               request.method == "DELETE")

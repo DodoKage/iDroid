@@ -249,6 +249,13 @@ final class AppleAuth {
         return parseJsonResult(reply);
     }
 
+    static Result autoEnrollFairPlay(boolean force) {
+        String body = force ? "{\"force\":true}" : "{}";
+        HttpReply reply = loopbackRequest(DEFAULT_FAIRPLAY_PORT, "POST", "/v1/fairplay/auto_enroll",
+                "application/json", body.getBytes(StandardCharsets.UTF_8), 30_000);
+        return parseJsonResult(reply);
+    }
+
     static Result configuratorAuth(String appleId, String password, String code) {
         try {
             JSONObject body = new JSONObject();

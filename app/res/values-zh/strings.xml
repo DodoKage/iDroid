@@ -458,6 +458,8 @@
     <string name="settings_apple_auth_fairplay">FairPlay 离线解密授权</string>
     <string name="settings_apple_auth_fairplay_ready">已导入授权 · 点击替换或清除</string>
     <string name="settings_apple_auth_fairplay_none">导入 .fpauth 授权文件或 16 字节凭证以自动解密安装</string>
+    <string name="settings_apple_auth_fairplay_auto">从已登录账号自动获取授权（免 Mac）</string>
+    <string name="settings_apple_auth_fairplay_auto_running">正在自动获取 FairPlay 机器授权…</string>
     <string name="settings_apple_auth_fairplay_import">导入授权文件…</string>
     <string name="settings_apple_auth_fairplay_clear">清除授权</string>
     <string name="settings_apple_auth_fairplay_imported">FairPlay 授权已导入。</string>

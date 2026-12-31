@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -35,6 +36,15 @@ class FairPlayService {
 
     std::uint16_t port() const noexcept { return bound_port_.load(std::memory_order_relaxed); }
     bool available() const;
+    bool import_credential_bytes_direct(const std::vector<std::uint8_t>& bytes, std::string& error);
+
+    using AutoEnrollHandler = std::function<HttpResponse(const std::vector<std::uint8_t>&)>;
+    using AutoEnrollStatusHandler = std::function<HttpResponse()>;
+    using AutoEnrollTrigger = std::function<bool()>;
+    void set_auto_enroll_hooks(AutoEnrollHandler enroll_handler,
+                               AutoEnrollStatusHandler status_handler,
+                               AutoEnrollTrigger try_auto_trigger,
+                               std::function<void()> on_erased);
 
     // Direct request handler for unit tests (non-file-streaming endpoints).
     HttpResponse handle_request_for_test(const HttpRequest& req);
@@ -123,6 +133,11 @@ class FairPlayService {
     std::map<std::string, Job> jobs_;
     std::mutex verified_mu_;
     std::map<std::string, std::int64_t> verified_binaries_;
+    std::mutex hooks_mu_;
+    AutoEnrollHandler auto_enroll_handler_;
+    AutoEnrollStatusHandler auto_enroll_status_handler_;
+    AutoEnrollTrigger auto_enroll_trigger_;
+    std::function<void()> on_erased_hook_;
 };
 
 }  // namespace idroid::appleauth

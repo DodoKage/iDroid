@@ -463,6 +463,8 @@
     <string name="settings_apple_auth_fairplay">Offline FairPlay decryption</string>
     <string name="settings_apple_auth_fairplay_ready">Authorization imported · tap to replace or clear</string>
     <string name="settings_apple_auth_fairplay_none">Import a .fpauth authorization or 16-byte credential file</string>
+    <string name="settings_apple_auth_fairplay_auto">Auto-authorize from signed-in account (no Mac)</string>
+    <string name="settings_apple_auth_fairplay_auto_running">Requesting FairPlay machine authorization…</string>
     <string name="settings_apple_auth_fairplay_import">Import authorization file…</string>
     <string name="settings_apple_auth_fairplay_clear">Clear authorization</string>
     <string name="settings_apple_auth_fairplay_imported">FairPlay authorization imported.</string>
